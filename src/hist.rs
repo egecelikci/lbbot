@@ -19,14 +19,24 @@ use crate::{
     bot::{Art, Bot, COLOR, Ctx, Hc, Out, cache_get, cache_put, escape, reply},
     db::{Kind, User},
     history::Entry,
-    lb::Prio,
     stats::{self, DAY},
     tz::Tz,
 };
 
+fn unique_tag_names<'a>(days: &[Option<&'a str>]) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    for &name in days.iter().flatten() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// A user's history with each track's artist, so any kind can be counted, and the time zone their days are in.
 pub(crate) struct Hist {
     pub entries: Vec<Entry>,
+    pub listens: i32,
     /// The artist of each track.
     pub artist: HashMap<i32, i32>,
     pub tz: Tz,
@@ -222,13 +232,31 @@ impl Bot {
                 None => Ok(reply("The server iceberg only works in servers.").into()),
             };
         }
-        if let Err(e) = self.ingest.update(user, Prio::Command).await {
+        if let Err(e) = self.ingest.refresh_for_command(user).await {
             tracing::warn!(error = ?e, "update during history command failed");
         }
-        let Some(h) = self.load(user).await? else { return Ok(account_changed().into()) };
+        if cmd == Hc::Overview {
+            let tz = Tz::new(user.tz.as_deref());
+            return self.load_overview(ctx, user, tz.day(now()), 0, note).await;
+        }
         let o = opts(arg);
+        if cmd == Hc::Milestone {
+            let Some((total, n, entry)) = self.db().milestone(user, o.number).await? else {
+                return Ok(account_changed().into());
+            };
+            if total == 0 {
+                return Ok(reply("No listens yet.").into());
+            }
+            let Some(entry) = entry else {
+                return Ok(reply(format!("You have {total} stored listens; pick a number from 1 to {total}.")).into());
+            };
+            let names = self.names_of(Kind::Track, [entry.track]).await?;
+            let out = embed(format!("Your {} listen", ordinal(n)), format!("**{}**\n{} ({})", names[&entry.track], date(entry.ts), ago(entry.ts)));
+            return Ok(with_note(out.build(), note).into());
+        }
+        let Some(h) = self.load(user).await? else { return Ok(account_changed().into()) };
         let out = match cmd {
-            Hc::Overview => return self.overview(ctx, &h, h.today(), 0, note).await,
+            Hc::Overview => unreachable!("handled above"),
             Hc::Streak => self.streak(&h).await?,
             Hc::Streaks => {
                 let kind = o.kind.unwrap_or(Kind::Artist);
@@ -285,20 +313,7 @@ impl Bot {
                     Err(e) => return Ok(e.into()),
                 }
             }
-            Hc::Milestone => {
-                let total = h.entries.len() as i64;
-                if total == 0 {
-                    return Ok(reply("No listens yet.").into());
-                }
-                let n = o.number.unwrap_or_else(|| stats::last_milestone(total));
-                match usize::try_from(n - 1).ok().and_then(|i| h.entries.get(i)) {
-                    Some(e) => {
-                        let names = self.names_of(Kind::Track, [e.track]).await?;
-                        embed(format!("Your {} listen", ordinal(n)), format!("**{}**\n{} ({})", names[&e.track], date(e.ts), ago(e.ts)))
-                    }
-                    None => return Ok(reply(format!("You have {total} stored listens; pick a number from 1 to {total}.")).into()),
-                }
-            }
+            Hc::Milestone => unreachable!("handled above"),
             Hc::Year => {
                 let this = stats::civil(h.today()).0;
                 let year = o.number.filter(|y| (1970..=this).contains(y)).unwrap_or(this);
@@ -363,8 +378,13 @@ impl Bot {
     /// A page turn on an overview: the same days as when it was sent, without fetching new listens.
     pub(crate) async fn overview_turn(&self, ctx: &Ctx, today: i64, page: usize) -> Result<Out> {
         let Some(user) = self.registered(ctx).await? else { return Ok(reply("Your account is gone.").into()) };
-        let Some(h) = self.load(&user).await? else { return Ok(account_changed().into()) };
-        self.overview(ctx, &h, today, page, None).await
+        self.load_overview(ctx, &user, today, page, None).await
+    }
+
+    async fn load_overview(&self, ctx: &Ctx, user: &User, today: i64, page: usize, note: Option<&str>) -> Result<Out> {
+        let from = Tz::new(user.tz.as_deref()).start(today - OVERVIEW_DAYS + 1);
+        let Some(h) = self.load_since(user, from).await? else { return Ok(account_changed().into()) };
+        self.overview(ctx, &h, today, page, note).await
     }
 
     /// Genres of an artist from MusicBrainz tags: the card cache first, else one search, cached for a day under its own key.
@@ -388,23 +408,27 @@ impl Bot {
     }
 
     pub(crate) async fn load(&self, user: &User) -> Result<Option<Hist>> {
-        let Some(entries) = self.db().history(user, None).await? else { return Ok(None) };
-        Ok(Some(self.history_stats(user, entries).await?))
+        self.load_since(user, i64::MIN).await
     }
 
-    pub(crate) async fn load_member(&self, guild: i64, user: &User) -> Result<Result<Hist, Embed>> {
-        let Some(entries) = self.roster_read(Some(guild), self.db().history(user, Some(guild))).await? else {
+    pub(crate) async fn load_since(&self, user: &User, from: i64) -> Result<Option<Hist>> {
+        let Some((entries, listens)) = self.db().history_since(user, None, from).await? else { return Ok(None) };
+        Ok(Some(self.history_stats(user, entries, listens).await?))
+    }
+
+    pub(crate) async fn load_member(&self, guild: i64, user: &User, from: i64) -> Result<Result<Hist, Embed>> {
+        let Some(entries) = self.roster_read(Some(guild), self.db().history_since(user, Some(guild), from)).await? else {
             return Ok(Err(roster_pending()));
         };
-        let Some(entries) = entries else { return Ok(Err(member_missing())) };
-        Ok(Ok(self.history_stats(user, entries).await?))
+        let Some((entries, listens)) = entries else { return Ok(Err(member_missing())) };
+        Ok(Ok(self.history_stats(user, entries, listens).await?))
     }
 
-    async fn history_stats(&self, user: &User, entries: Vec<Entry>) -> Result<Hist> {
+    async fn history_stats(&self, user: &User, entries: Vec<Entry>, listens: i32) -> Result<Hist> {
         let mut tracks: Vec<i32> = entries.iter().map(|e| e.track).collect();
         tracks.sort_unstable();
         tracks.dedup();
-        Ok(Hist { artist: self.db().track_artists(&tracks).await?, entries, tz: Tz::new(user.tz.as_deref()) })
+        Ok(Hist { artist: self.db().track_artists(&tracks).await?, entries, listens, tz: Tz::new(user.tz.as_deref()) })
     }
 
     /// Escaped display names; an id without one shows as "?".
@@ -440,21 +464,36 @@ impl Bot {
         let pages = days.len().div_ceil(PER_PAGE);
         let page = page.min(pages - 1);
         let shown = &days[page * PER_PAGE..((page + 1) * PER_PAGE).min(days.len())];
-        let mut sections = Vec::new();
-        for &day in shown {
+        let kinds = [Kind::Artist, Kind::Album, Kind::Track];
+        let rows: Vec<_> = shown.iter().map(|&day| {
             let slice = h.day(day);
-            let mut lines = vec![format!("**{}** · {} plays", day_label(day), slice.len())];
-            let mut genre_done = false;
-            for kind in [Kind::Artist, Kind::Album, Kind::Track] {
-                let Some(&(id, n)) = stats::top(slice, h.key(kind)).first() else { continue };
-                let name = self.db().names(kind, &[id]).await?.remove(&id).unwrap_or_else(|| "?".into());
-                if !genre_done {
-                    genre_done = true;
-                    if let Some(tags) = self.artist_tags(&name).await {
-                        lines.push(format!("*{}*", escape(&tags)));
-                    }
-                }
-                lines.push(format!("{} · *{n} plays*", escape(&name)));
+            (day, slice.len(), kinds.map(|kind| stats::top(slice, h.key(kind)).first().copied()))
+        }).collect();
+        let ids = |slot: usize| rows.iter().filter_map(move |(_, _, top)| top[slot].map(|r| r.0)).collect::<Vec<_>>();
+        let (artists, albums, tracks) = (ids(0), ids(1), ids(2));
+        let (artists, albums, tracks) = tokio::try_join!(
+            self.db().names(Kind::Artist, &artists),
+            self.db().names(Kind::Album, &albums),
+            self.db().names(Kind::Track, &tracks),
+        )?;
+        let names = [&artists, &albums, &tracks];
+        let artists_by_day: Vec<_> = rows.iter().map(|(_, _, top)| {
+            let (slot, (id, _)) = top.iter().copied().enumerate().find_map(|(slot, row)| Some((slot, row?)))?;
+            names[slot].get(&id).map(String::as_str)
+        }).collect();
+        let artists = unique_tag_names(&artists_by_day);
+        let tags: HashMap<_, _> = futures_util::future::join_all(artists.into_iter().map(|name| async move {
+            (name, tokio::time::timeout(std::time::Duration::from_millis(1200), self.artist_tags(name)).await.ok().flatten())
+        })).await.into_iter().collect();
+        let mut sections = Vec::new();
+        for ((day, count, top), artist) in rows.into_iter().zip(artists_by_day) {
+            let mut lines = vec![format!("**{}** · {count} plays", day_label(day))];
+            if let Some(tags) = artist.and_then(|name| tags.get(name)).and_then(Option::as_deref) {
+                lines.push(format!("*{}*", escape(tags)));
+            }
+            for (slot, (id, plays)) in top.into_iter().enumerate().filter_map(|(slot, row)| Some((slot, row?))) {
+                let name = names[slot].get(&id).map_or("?", String::as_str);
+                lines.push(format!("{} · *{plays} plays*", escape(name)));
             }
             sections.push(lines.join("\n"));
         }
@@ -530,11 +569,11 @@ impl Bot {
         if other.id == user.id {
             return Ok(reply("That's you. Mention someone else."));
         }
-        let theirs = match self.load_member(guild, &other).await? {
+        let (from, label) = since(&opts(rest), None, "all time");
+        let theirs = match self.load_member(guild, &other, from).await? {
             Ok(history) => history,
             Err(response) => return Ok(response),
         };
-        let (from, label) = since(&opts(rest), None, "all time");
         let count = |h: &Hist| -> (HashMap<i32, i64>, i64) {
             let slice = stats::range(&h.entries, from, i64::MAX);
             (stats::top(slice, h.key(Kind::Artist)).into_iter().map(|(k, n)| (k, i64::from(n))).collect(), slice.len() as i64)
@@ -674,6 +713,11 @@ fn pace_embed(title: &str, o: &Opts, total: i64, goal: i64, entries: &[Entry], m
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overview_shares_tag_lookups_for_repeated_artists() {
+        assert_eq!(super::unique_tag_names(&[Some("A"), Some("B"), Some("A"), None]), ["A", "B"]);
+    }
+
     use super::*;
 
     #[test]

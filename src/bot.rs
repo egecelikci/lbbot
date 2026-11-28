@@ -58,7 +58,8 @@ pub struct Bot {
     pub chart_uses: std::sync::Mutex<HashMap<i64, (std::time::Instant, u8)>>,
     /// Autocomplete lists per Discord id (see `suggest`).
     pub suggest_cache: crate::suggest::Cache,
-    pub members: tokio::sync::Mutex<MemberState>,
+    pub members: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<MemberState>>>>,
+    pub chart_cache: crate::chart::ChartCache,
     pub chart_slots: tokio::sync::Semaphore,
     pub roster_gate: std::sync::Mutex<RosterGate>,
 }
@@ -181,9 +182,10 @@ impl RosterGate {
         }
     }
 
-    fn next_repair(&mut self, shard: u32, total: u32) -> Option<(i64, Repair, bool)> {
+    pub(crate) fn next_repair(&mut self, shard: u32, total: u32, active: &HashSet<i64>) -> Option<(i64, Repair, bool)> {
         let (&guild, _) = self.repairs.iter().filter(|(guild, (due, _))| {
             (**guild as u64 >> 22) % u64::from(total) == u64::from(shard)
+                && !active.contains(guild)
                 && *due <= Instant::now()
                 && !self.pending.contains_key(guild)
         }).min_by_key(|(_, (due, _))| *due)?;
@@ -641,7 +643,7 @@ impl Bot {
             Event::GuildCreate(g) => {
                 let id = g.id();
                 self.roster_gate.lock().unwrap().ready.remove(&(id.get() as i64));
-                self.members.lock().await.refreshes.remove(&(id.get() as i64));
+                self.member_state(id.get() as i64).lock_owned().await.refreshes.remove(&(id.get() as i64));
                 let twilight_model::gateway::payload::incoming::GuildCreate::Available(g) = &*g else {
                     let mut gate = self.roster_gate.lock().unwrap();
                     if !gate.coalescing(id.get() as i64) { gate.repairs.remove(&(id.get() as i64)); }
@@ -659,7 +661,7 @@ impl Bot {
                     if !gate.coalescing(id) { gate.repairs.remove(&id); }
                 }
                 if g.unavailable.unwrap_or(false) {
-                    self.members.lock().await.refreshes.remove(&id);
+                    self.member_state(id).lock_owned().await.refreshes.remove(&id);
                     return Ok(());
                 }
                 self.forget_guild(id).await
@@ -670,7 +672,7 @@ impl Bot {
             }
             Event::MemberChunk(c) => {
                 let guild = c.guild_id.get() as i64;
-                let mut state = self.members.lock().await;
+                let mut state = self.member_state(guild).lock_owned().await;
                 let refreshes = &mut state.refreshes;
                 if let Some(refresh) = refreshes.get_mut(&guild)
                     && c.nonce.as_deref() == Some(refresh.nonce.as_str())
@@ -705,10 +707,9 @@ impl Bot {
         self.request_members(id, sender).await
     }
 
-    pub(crate) async fn repair_roster(&self, shard: u32, total: u32, sender: &MessageSender) {
-        let Some((guild, repair, cleanup)) = self.roster_gate.lock().unwrap().next_repair(shard, total) else { return };
+    pub(crate) async fn repair_roster(&self, guild: i64, repair: Repair, cleanup: bool, sender: &MessageSender) {
         if repair.coalesces() || cleanup {
-            self.members.lock().await.refreshes.remove(&guild);
+            self.member_state(guild).lock_owned().await.refreshes.remove(&guild);
         }
         if cleanup && let Err(error) = self.forget_guild(guild).await {
             tracing::warn!(guild, ?error, "couldn't discard previous server installation");
@@ -733,7 +734,7 @@ impl Bot {
     async fn forget_guild(&self, guild: i64) -> Result<()> {
         self.guild_names.write().unwrap().remove(&guild);
         self.prefixes.write().unwrap().remove(&guild);
-        let mut state = self.members.lock().await;
+        let mut state = self.member_state(guild).lock_owned().await;
         state.refreshes.remove(&guild);
         state.refreshed.insert(guild, Instant::now());
         self.db().forget_guild(guild).await
@@ -741,9 +742,9 @@ impl Bot {
 
     async fn request_members(&self, guild: Id<GuildMarker>, sender: &MessageSender) -> Result<()> {
         static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
-        let mut state = self.members.lock().await;
-        let refreshes = &mut state.refreshes;
         let key = guild.get() as i64;
+        let mut state = self.member_state(key).lock_owned().await;
+        let refreshes = &mut state.refreshes;
         let timeout = Duration::from_secs(120);
         if let Some(refresh) = refreshes.get(&key)
             && refresh.started.elapsed() < timeout
@@ -761,15 +762,21 @@ impl Bot {
         Ok(())
     }
 
-    pub(crate) async fn prune_member_refreshes(&self) {
-        let mut state = self.members.lock().await;
-        state.refreshes.retain(|_, r| r.started.elapsed() < Duration::from_secs(120));
-        state.departures.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
-        state.refreshed.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
+    pub(crate) fn prune_member_refreshes(&self) {
+        self.members.lock().unwrap().retain(|_, cell| {
+            if Arc::strong_count(cell) > 1 {
+                return true;
+            }
+            let mut state = cell.try_lock().expect("membership lock has no other owners");
+            state.refreshes.retain(|_, r| r.started.elapsed() < Duration::from_secs(120));
+            state.departures.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
+            state.refreshed.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
+            !(state.refreshes.is_empty() && state.departures.is_empty() && state.refreshed.is_empty())
+        });
     }
 
     async fn member_change(&self, guild: i64, discord_id: i64, name: Option<String>) -> Result<()> {
-        let mut state = self.members.lock().await;
+        let mut state = self.member_state(guild).lock_owned().await;
         if let Some(refresh) = state.refreshes.get_mut(&guild) {
             refresh.changes.insert(discord_id, name.clone());
         }
@@ -801,8 +808,12 @@ impl Bot {
         self.roster_read(Some(guild), self.db().is_member(guild, user)).await
     }
 
+    fn member_state(&self, guild: i64) -> Arc<tokio::sync::Mutex<MemberState>> {
+        self.members.lock().unwrap().entry(guild).or_default().clone()
+    }
+
     async fn remember_member(&self, ctx: &Ctx, guild: i64) -> Result<()> {
-        let state = self.members.lock().await;
+        let state = self.member_state(guild).lock_owned().await;
         if self.guild_names.read().unwrap().contains_key(&guild)
             && state.accepts_command(guild, ctx.discord_id, ctx.received)
         {
@@ -841,14 +852,21 @@ impl Bot {
             name: display_name(&msg.author, msg.member.as_ref().and_then(|m| m.nick.as_deref())),
         };
         let typing = self.http.create_typing_trigger(msg.channel_id);
-        let _ = typing.await;
-        let out: Out = match cmd {
-            Cmd::Login => reply("Use `/login` so your token stays private.").into(),
-            Cmd::Prefix(_) => reply(format!("Prefix: `{prefix}`. Use `/prefix` to change it (needs Manage Server).")).into(),
-            Cmd::RefreshMembers => reply("Use `/refreshmembers` to reload the member list (needs Manage Server).").into(),
-            Cmd::FeaturedBlock => self.featured_block(&ctx).await.unwrap_or_else(error_reply).into(),
-            cmd => self.run(&ctx, cmd).await.unwrap_or_else(failed),
+        let response = async {
+            match cmd {
+                Cmd::Login => reply("Use `/login` so your token stays private.").into(),
+                Cmd::Prefix(_) => reply(format!("Prefix: `{prefix}`. Use `/prefix` to change it (needs Manage Server).")).into(),
+                Cmd::RefreshMembers => reply("Use `/refreshmembers` to reload the member list (needs Manage Server).").into(),
+                Cmd::FeaturedBlock => self.featured_block(&ctx).await.unwrap_or_else(error_reply).into(),
+                cmd => self.run(&ctx, cmd).await.unwrap_or_else(failed),
+            }
         };
+        tokio::pin!(response);
+        let out: Out = tokio::select! {
+            out = &mut response => out,
+            _ = typing => response.await,
+        };
+        let sending = Instant::now();
         self.http
             .create_message(msg.channel_id)
             .flags(V2)
@@ -856,6 +874,7 @@ impl Bot {
             .attachments(&out.files)
             .reply(msg.id)
             .await?;
+        tracing::debug!(cmd = name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "text reply delivered");
         Ok(())
     }
 
@@ -897,7 +916,9 @@ impl Bot {
                 let ephemeral = matches!(cmd, Cmd::Privacy | Cmd::Remove { .. } | Cmd::Prefix(_) | Cmd::Chart { private: true, .. });
                 self.defer(i, ephemeral).await?;
                 let out = self.run(&ctx, cmd).await.unwrap_or_else(failed);
+                let sending = Instant::now();
                 client.update_response(&i.token).flags(V2).components(Some(&out.card())).attachments(&out.files).await?;
+                tracing::debug!(cmd = %data.name, elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "slash reply delivered");
             }
             Some(InteractionData::MessageComponent(data)) => {
                 if let Some((owner, chart)) = crate::chart::from_button(&data.custom_id) {
@@ -934,7 +955,9 @@ impl Bot {
                 // Keeping no old attachments drops the previous picture, also when the new reply has none.
                 let card = out.card();
                 let update = client.update_response(&i.token).flags(V2).embeds(Some(&[])).components(Some(&card));
+                let sending = Instant::now();
                 update.keep_attachment_ids(&[]).attachments(&out.files).await?;
+                tracing::debug!(elapsed_ms = received.elapsed().as_millis(), discord_ms = sending.elapsed().as_millis(), "chart edit delivered");
             }
             Some(InteractionData::ModalSubmit(data)) if data.custom_id == "login" => {
                 let guard = Self::acknowledge_login(login_guard, self.defer(i, true)).await?;
@@ -1122,7 +1145,7 @@ impl Bot {
                 })
             }
             Cmd::Np => {
-                let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.update(&user, crate::lb::Prio::Command));
+                let (now, updated) = tokio::join!(self.ingest.lb.now_or_last(&user.lb_name), self.ingest.refresh_for_command(&user));
                 if let Err(e) = updated {
                     tracing::warn!(error = ?e, "update during np failed");
                 }
@@ -1164,7 +1187,7 @@ impl Bot {
                     Ok(s) => s,
                     Err(e) => return Ok(e),
                 };
-                if let Err(e) = self.ingest.update(&user, crate::lb::Prio::Command).await {
+                if let Err(e) = self.ingest.refresh_for_command(&user).await {
                     tracing::warn!(error = ?e, "update during wk failed");
                 }
                 let Some((id, title)) = self.db().find(kind, &artist, name.as_deref()).await? else {
@@ -1316,7 +1339,18 @@ impl Bot {
         let cached = cache_get(&self.art_cache.lock().unwrap(), &key);
         let mut art = match cached {
             Some(art) => art,
-            None => self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key).await,
+            None => {
+                let (page, mbid, cover) = match kind {
+                    Kind::Artist => ("artist", &mapping["artist_mbids"][0], None),
+                    Kind::Album => ("album", &mapping["release_group_mbid"], crate::lb::cover_url(&mapping)),
+                    Kind::Track => ("track", &mapping["recording_mbid"], crate::lb::cover_url(&mapping)),
+                };
+                let fallback = Art { cover, tags: None, url: mbid.as_str().map(|id| crate::lb::page_url(page, id)) };
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.fetch_art_cached(kind, artist, track, album, mapping, key, name_key),
+                ).await.unwrap_or(fallback)
+            }
         };
         // Without an id the title still links somewhere: a ListenBrainz search.
         if art.url.is_none() {
@@ -1598,6 +1632,70 @@ const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn art_timeout_uses_the_known_cover_and_track_link() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = crate::meta::tests::bot(db, lb);
+        let (seen, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(reply_after(listener, async {
+            let _ = seen.send(());
+            std::future::pending::<Result<()>>().await
+        }, "{}"));
+        let track_id = "e97f805a-ab48-4c52-855e-07049142113d";
+        let mapping = serde_json::json!({
+            "recording_mbid": track_id, "caa_release_mbid": "e97f805a-ab48-4c52-855e-07049142113e", "caa_id": 42
+        });
+        let cover = crate::lb::cover_url(&mapping).unwrap();
+        let art = bot.art(Kind::Track, "Artist", Some("Track"), Some("Album"), mapping).await;
+        server.abort();
+        received.await?;
+        assert_eq!(art.cover, Some(cover));
+        assert_eq!(art.url, Some(crate::lb::page_url("track", track_id)));
+        assert!(bot.art_cache.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_filtered_chart_does_not_fetch_a_second_metadata_batch() -> Result<()> {
+        use crate::lb::{Listen, TrackMetadata};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let ctx = Ctx { received: Instant::now(), discord_id: 376, guild: None, name: "Filtered chart".into() };
+        let id = db.upsert_user(ctx.discord_id, "filtered-chart-test", "token").await?;
+        let listens: Vec<_> = (0..60).map(|i| Listen {
+            listened_at: 100.0 + f64::from(i), recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: "Filtered Chart Test".into(), track_name: format!("Track {i}"),
+                release_name: Some(format!("Album {i}")), ..Default::default()
+            },
+        }).collect();
+        db.store(id, db.intern(&listens).await?, true).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            let n = first.read(&mut request).await?;
+            assert!(request[..n].starts_with(b"POST /1/metadata/lookup/ "));
+            let extra = tokio::time::timeout(Duration::from_millis(250), listener.accept()).await.is_ok();
+            first.write_all(b"HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 20\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await?;
+            anyhow::Ok(extra)
+        });
+        let bot = crate::meta::tests::bot(db.clone(), lb);
+        let (chart, _) = crate::chart::parse(Kind::Album, "3x3 alltime ns");
+        let out = bot.chart(&ctx, &chart).await;
+        db.delete_user(id).await?;
+        assert_eq!(out?.files.len(), 1);
+        assert!(!tokio::time::timeout(Duration::from_secs(1), server).await???, "an extra batch was sent before the first returned");
+        Ok(())
+    }
+
     async fn reply_after(
         listener: tokio::net::TcpListener,
         action: impl std::future::Future<Output = Result<()>>,
@@ -1727,9 +1825,10 @@ mod tests {
         gate.mark_ready(42);
         assert_eq!(gate.ticket(42), None);
         assert!(gate.ticket(24).is_some());
-        assert!(gate.next_repair(0, 1).is_none());
+        assert!(gate.next_repair(0, 1, &HashSet::new()).is_none());
         gate.complete(42);
-        assert_eq!(gate.next_repair(0, 1), Some((42, Repair::Leave, true)));
+        assert!(gate.next_repair(0, 1, &HashSet::from([42])).is_none());
+        assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((42, Repair::Leave, true)));
         assert_eq!(gate.ticket(42), None);
     }
 
@@ -1742,16 +1841,16 @@ mod tests {
         gate.schedule_recovery(42, Repair::Join("New server".into()), now);
         // An older removal can still be in the worker queue.
         gate.schedule_recovery(42, Repair::Leave, now - Duration::from_secs(1));
-        assert!(gate.next_repair(0, 1).is_none());
+        assert!(gate.next_repair(0, 1, &HashSet::new()).is_none());
         gate.complete(42);
         let expected = Repair::Join("New server".into());
-        assert_eq!(gate.next_repair(0, 1), Some((42, expected, true)));
+        assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((42, expected, true)));
 
         gate.retry(42, Repair::Join("New server".into()), true);
         gate.mark_ready(42);
         assert_eq!(gate.ticket(42), None);
         gate.repairs.get_mut(&42).unwrap().0 = now;
-        assert_eq!(gate.next_repair(0, 1), Some((42, Repair::Join("New server".into()), true)));
+        assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((42, Repair::Join("New server".into()), true)));
     }
 
     #[test]
@@ -1765,7 +1864,7 @@ mod tests {
         assert!(*due < original_deadline);
         *due = Instant::now();
         assert_eq!(gate.ticket(42), None);
-        assert_eq!(gate.next_repair(0, 1), Some((42, Repair::Refresh, false)));
+        assert_eq!(gate.next_repair(0, 1, &HashSet::new()), Some((42, Repair::Refresh, false)));
         gate.mark_ready(42);
         assert!(gate.ticket(42).is_some());
     }

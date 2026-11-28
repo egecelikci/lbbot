@@ -116,7 +116,7 @@ impl Bot {
         }
         let top: Vec<(i32, u32)> = stats::top(&h.entries, |e| Some(e.track)).into_iter().take(300).collect();
         // Only the release section needs ListenBrainz; when it's down the years above still show.
-        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>()).await.unwrap_or_else(|e| {
+        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::RecordingDetails).await.unwrap_or_else(|e| {
             tracing::warn!(error = ?e, "release dates for on this day failed");
             HashMap::new()
         });
@@ -224,7 +224,7 @@ impl Bot {
         let (from, label) = since(o, None, "all time");
         let top: Vec<(i32, u32)> = stats::top(stats::range(&h.entries, from, i64::MAX), |e| Some(e.track)).into_iter().take(200).collect();
         let all_time: HashMap<i32, u32> = stats::top(&h.entries, |e| Some(e.track)).into_iter().collect();
-        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>()).await?;
+        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::Id).await?;
         let mbids: Vec<&str> = top.iter().filter_map(|t| facts.get(&t.0)?.mbid.as_deref()).collect();
         let pop = self.popularity("recording", &mbids).await?;
         let mut scored: Vec<(f64, i32, i64, i64)> = Vec::new();
@@ -305,7 +305,7 @@ impl Bot {
         let (from, label) = since(o, None, "all time");
         let slice = stats::range(&h.entries, from, i64::MAX);
         let top: Vec<(i32, u32)> = stats::top(slice, |e| Some(e.track)).into_iter().take(500).collect();
-        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>()).await?;
+        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::RecordingDetails).await?;
         let rows: Vec<(i32, u32)> = top.iter().filter_map(|&(t, n)| facts.get(&t)?.released.filter(|r| *r > 0).map(|r| (r / 10_000, n))).collect();
         let (by_decade, Some(mean)) = stats::decades(&rows) else {
             return Ok(reply(format!("No release dates found for your tracks ({label}) yet.")).into());
@@ -333,7 +333,7 @@ impl Bot {
             return Ok(embed(String::new(), format!("No listens ({label}).")));
         }
         let tracks: Vec<i32> = stats::top(slice, |e| Some(e.track)).into_iter().map(|t| t.0).collect();
-        let facts = self.track_facts(&tracks).await?;
+        let facts = self.track_facts(&tracks, crate::meta::TrackField::RecordingDetails).await?;
         let len = |t: i32| facts.get(&t).and_then(|f| f.length_ms).filter(|l| *l > 0).map(i64::from);
         let Some((avg, known)) = stats::average_length(slice, len) else {
             return Ok(embed(String::new(), format!("No track lengths found for your listens ({label}) yet.")));
@@ -371,7 +371,7 @@ impl Bot {
     /// Your most played tracks ListenBrainz can't link to a MusicBrainz recording, which the id-based stats miss.
     pub(crate) async fn unlinked(&self, h: &Hist) -> Result<EmbedBuilder> {
         let top: Vec<(i32, u32)> = stats::top(&h.entries, |e| Some(e.track)).into_iter().take(100).collect();
-        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>()).await?;
+        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::Id).await?;
         let missing: Vec<(i32, u32)> = top.iter().copied().filter(|(t, _)| facts.get(t).is_some_and(|f| f.mbid.is_none())).collect();
         if missing.is_empty() {
             return Ok(embed(String::new(), format!("All of your top {} tracks are linked to MusicBrainz.", top.len())));

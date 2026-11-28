@@ -339,7 +339,6 @@ impl Db {
     }
 
     /// The server's most played artists, from the members' counters: (artist, plays).
-    // shortcut: the counters have no user index, so this reads all of `user_artists`; add one if servers get big.
     pub async fn server_top_artists(&self, guild: i64, limit: i64) -> Result<Vec<(i32, i64)>> {
         Ok(sqlx::query_as(
             "SELECT c.artist_id, sum(c.plays)::bigint FROM user_artists c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
@@ -403,7 +402,7 @@ impl Db {
         let last: Option<(i32, Vec<u8>)> =
             sqlx::query_as("SELECT seq, data FROM history WHERE user_id = $1 ORDER BY seq DESC LIMIT 1")
                 .bind(user_id).fetch_optional(&mut *tx).await?;
-        let (mut seq, mut pending) = match last {
+        let (seq, mut pending) = match last {
             Some((seq, data)) => (seq, history::decode(&data)?),
             None => (0, Vec::new()),
         };
@@ -414,11 +413,13 @@ impl Db {
             return Ok(tx.commit().await?);
         }
         pending.extend_from_slice(&entries);
-        for chunk in pending.chunks(CHUNK) {
-            sqlx::query("INSERT INTO history (user_id, seq, data) VALUES ($1, $2, $3)
+        let chunks = tokio::task::spawn_blocking(move || pending.chunks(CHUNK).map(history::encode).collect::<Vec<_>>()).await?;
+        for (batch, chunks) in chunks.chunks(32).enumerate() {
+            let start = seq + (batch * 32) as i32;
+            sqlx::query("INSERT INTO history (user_id, seq, data)
+                         SELECT $1, $2 + ord::int - 1, data FROM unnest($3::bytea[]) WITH ORDINALITY AS x(data, ord)
                          ON CONFLICT (user_id, seq) DO UPDATE SET data = EXCLUDED.data")
-                .bind(user_id).bind(seq).bind(history::encode(chunk)).execute(&mut *tx).await?;
-            seq += 1;
+                .bind(user_id).bind(start).bind(chunks).execute(&mut *tx).await?;
         }
 
         let mut tracks: HashMap<i32, i32> = HashMap::new();
@@ -503,23 +504,111 @@ impl Db {
             .bind(id).bind(user_id).bind(global).fetch_optional(&self.0).await?.unwrap_or(0))
     }
 
-    /// A user's whole history, oldest first.
-    // shortcut: decodes every chunk on each command (~25 for 100k listens); read only the newest chunks for short periods if this gets slow.
-    pub async fn history(&self, user: &User, guild: Option<i64>) -> Result<Option<Vec<Entry>>> {
-        let chunks: Vec<Option<Vec<u8>>> = sqlx::query_scalar(
-            "SELECT h.data FROM users u LEFT JOIN history h ON h.user_id = u.id
+    #[cfg(test)]
+    async fn history(&self, user: &User, guild: Option<i64>) -> Result<Option<Vec<Entry>>> {
+        Ok(self.history_since(user, guild, i64::MIN).await?.map(|(entries, _)| entries))
+    }
+
+    /// The selected listens and the account's total in the same database snapshot.
+    pub async fn history_since(&self, user: &User, guild: Option<i64>, from: i64) -> Result<Option<(Vec<Entry>, i32)>> {
+        let guild = guild.map(|id| self.1.id(id));
+        if from == i64::MIN {
+            let rows = Self::history_chunks(&self.0, user, guild, None, None).await?;
+            let Some(&(total, _, _)) = rows.first() else { return Ok(None) };
+            let mut entries = Vec::with_capacity(rows.len() * CHUNK);
+            for (_, _, data) in rows.into_iter().rev() {
+                if let Some(data) = data {
+                    entries.extend(history::decode(&data)?);
+                }
+            }
+            return Ok(Some((entries, total)));
+        }
+
+        const BATCH: i64 = 4;
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+        let (mut total, mut before) = (None, None);
+        let mut entries = Vec::new();
+        'read: loop {
+            let rows = Self::history_chunks(&mut *tx, user, guild, before, Some(BATCH)).await?;
+            let count = rows.len();
+            for (listens, seq, data) in rows {
+                total = Some(listens);
+                let (Some(seq), Some(data)) = (seq, data) else { break 'read };
+                let chunk = history::decode(&data)?;
+                let first = chunk.partition_point(|entry| entry.ts < from);
+                entries.extend(chunk[first..].iter().rev().copied());
+                if first > 0 {
+                    break 'read;
+                }
+                before = Some(seq);
+            }
+            if count < BATCH as usize {
+                break;
+            }
+        }
+        tx.commit().await?;
+        entries.reverse();
+        Ok(total.map(|total| (entries, total)))
+    }
+
+    async fn history_chunks<'e>(
+        executor: impl sqlx::PgExecutor<'e>, user: &User, guild: Option<i64>, before: Option<i32>, limit: Option<i64>,
+    ) -> Result<Vec<(i32, Option<i32>, Option<Vec<u8>>)>> {
+        Ok(sqlx::query_as(
+            "SELECT u.listens, h.seq, h.data FROM users u LEFT JOIN LATERAL (
+                 SELECT seq, data FROM history
+                 WHERE user_id = u.id AND ($4::int IS NULL OR seq < $4) ORDER BY seq DESC LIMIT $5
+             ) h ON true
              WHERE u.id = $1 AND u.lb_name = $2 AND ($3::bigint IS NULL OR EXISTS (
                  SELECT 1 FROM guild_members m WHERE m.guild_hash = $3 AND m.user_id = u.id
-             )) ORDER BY h.seq",
-        ).bind(user.id).bind(&user.lb_name).bind(guild.map(|id| self.1.id(id))).fetch_all(&self.0).await?;
-        if chunks.is_empty() {
+             )) ORDER BY h.seq DESC",
+        ).bind(user.id).bind(&user.lb_name).bind(guild).bind(before).bind(limit).fetch_all(executor).await?)
+    }
+
+    /// Only the requested history block is decoded. The count and block share one snapshot.
+    pub async fn milestone(&self, user: &User, requested: Option<i64>) -> Result<Option<(i64, i64, Option<Entry>)>> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+        let total: Option<i32> = sqlx::query_scalar("SELECT listens FROM users WHERE id = $1 AND lb_name = $2")
+            .bind(user.id).bind(&user.lb_name).fetch_optional(&mut *tx).await?;
+        let Some(total) = total.map(i64::from) else {
+            tx.commit().await?;
             return Ok(None);
-        }
-        let mut out = Vec::with_capacity(chunks.len() * CHUNK);
-        for chunk in chunks.iter().flatten() {
-            out.extend(history::decode(chunk)?);
-        }
-        Ok(Some(out))
+        };
+        let n = requested.unwrap_or_else(|| crate::stats::last_milestone(total));
+        let entry = if (1..=total).contains(&n) {
+            let i = (n - 1) as usize;
+            let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
+                .bind(user.id).bind((i / CHUNK) as i32).fetch_optional(&mut *tx).await?;
+            match data {
+                Some(data) => history::decode(&data)?.get(i % CHUNK).copied(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(Some((total, n, entry)))
+    }
+
+    pub async fn top_names(&self, user: &User, kind: Kind, limit: i64) -> Result<Vec<(String, u32)>> {
+        let (counters, id) = counter_table(kind);
+        let (table, title, artist) = match kind {
+            Kind::Artist => ("artists", "item.name", ""),
+            Kind::Album => ("albums", "a.name || ' - ' || item.name", "JOIN artists a ON a.id = item.artist_id"),
+            Kind::Track => ("tracks", "a.name || ' - ' || item.name", "JOIN artists a ON a.id = item.artist_id"),
+        };
+        let rows: Vec<(String, i32)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {title}, top.plays FROM users u
+             CROSS JOIN LATERAL (
+                 SELECT c.{id} AS id, c.plays FROM {counters} c WHERE c.user_id = u.id
+                 ORDER BY c.plays DESC, c.{id} LIMIT $3
+             ) top
+             JOIN {table} item ON item.id = top.id {artist}
+             WHERE u.id = $1 AND u.lb_name = $2 ORDER BY top.plays DESC, top.id",
+        ))).bind(user.id).bind(&user.lb_name).bind(limit).fetch_all(&self.0).await?;
+        Ok(rows.into_iter().map(|(name, plays)| (name, plays as u32)).collect())
     }
 
     /// The artist of each track.
@@ -544,7 +633,7 @@ impl Db {
     }
 
     /// Server members' plays of the given artists, with their name and total listens: (user id, name, total, artist, plays).
-    /// Reads the counters by artist (their key), since they have no user index.
+    /// Limits the counters to the requested artists.
     pub async fn member_artist_plays(&self, guild: i64, artists: &[i32]) -> Result<Vec<(i32, String, i64, i32, i64)>> {
         Ok(sqlx::query_as(
             "SELECT u.id, gm.name, u.listens::bigint, c.artist_id, c.plays::bigint
@@ -630,25 +719,10 @@ async fn bump(tx: &mut Tx<'_>, table: &str, col: &str, user_id: i32, counts: &Ha
     Ok(())
 }
 
-/// The counter tables have no user_id index (to save space); the keys to delete come from the user's history.
 async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
-    let chunks: Vec<Vec<u8>> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1")
-        .bind(user_id).fetch_all(&mut **tx).await?;
-    let (mut tracks, mut albums) = (HashSet::new(), HashSet::new());
-    for c in &chunks {
-        for e in history::decode(c)? {
-            tracks.insert(e.track);
-            albums.insert(e.album);
-        }
-    }
-    let tracks: Vec<i32> = tracks.into_iter().collect();
-    let albums: Vec<i32> = albums.into_iter().collect();
-    sqlx::query("DELETE FROM user_tracks WHERE user_id = $1 AND track_id = ANY($2)").bind(user_id).bind(&tracks).execute(&mut **tx).await?;
-    sqlx::query("DELETE FROM user_albums WHERE user_id = $1 AND album_id = ANY($2)").bind(user_id).bind(&albums).execute(&mut **tx).await?;
-    sqlx::query(
-        "DELETE FROM user_artists WHERE user_id = $1 AND artist_id IN (SELECT DISTINCT artist_id FROM tracks WHERE id = ANY($2))",
-    )
-    .bind(user_id).bind(&tracks).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM user_tracks WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM user_albums WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM user_artists WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM history WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("UPDATE users SET listens = 0, last_ts = 0, count_offset = 0, obscurity = NULL WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
     Ok(())
@@ -670,6 +744,32 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[tokio::test]
+    async fn recent_history_keeps_order_total_and_membership_across_chunks() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(351, "history-window", "token").await?;
+        let first = db.intern(&[listen(100, "History Window", "Track", None)]).await?[0];
+        let length = CHUNK * 6 + 1;
+        let entries: Vec<_> = (0..length).map(|i| Entry { ts: first.ts + i as i64, ..first }).collect();
+        db.store(id, entries.clone(), true).await?;
+        let user = db.user(id).await?;
+        db.add_members(352, &[(351, "History Window".into())]).await?;
+        let start = CHUNK + 10;
+        let cut = entries[start].ts;
+        assert_eq!(db.history_since(&user, Some(352), cut).await?, Some((entries[start..].to_vec(), length as i32)));
+        assert_eq!(db.history_since(&user, None, first.ts + length as i64).await?, Some((Vec::new(), length as i32)));
+        let boundary = (CHUNK + 1) as i64;
+        assert_eq!(db.milestone(&user, Some(boundary)).await?, Some((length as i64, boundary, Some(entries[CHUNK]))));
+        assert_eq!(db.milestone(&user, Some(0)).await?, Some((length as i64, 0, None)));
+        let default = crate::stats::last_milestone(length as i64);
+        assert_eq!(db.milestone(&user, None).await?, Some((length as i64, default, Some(entries[default as usize - 1]))));
+        db.remove_member(352, 351).await?;
+        assert!(db.history_since(&user, Some(352), cut).await?.is_none());
+        db.delete_user(id).await?;
+        Ok(())
     }
 
     /// Needs a real Postgres: skipped when `TEST_DATABASE_URL` is not set.
@@ -702,6 +802,16 @@ mod tests {
         assert_eq!(db.track_artists(&[track]).await?[&track], artist);
         assert!(db.names(Kind::Track, &[track]).await?[&track].eq_ignore_ascii_case("Radiohead - Creep"));
         assert!(db.names(Kind::Artist, &[artist]).await?[&artist].eq_ignore_ascii_case("Radiohead"));
+        let user = db.user(a).await?;
+        let artist_suggestions = db.top_names(&user, Kind::Artist, 1).await?;
+        assert_eq!(artist_suggestions[0].1, 3);
+        assert!(artist_suggestions[0].0.eq_ignore_ascii_case("Radiohead"));
+        let track_suggestions = db.top_names(&user, Kind::Track, 1).await?;
+        assert_eq!(track_suggestions[0].1, 2);
+        assert!(track_suggestions[0].0.eq_ignore_ascii_case("Radiohead - Creep"));
+        let album_suggestions = db.top_names(&user, Kind::Album, 5).await?;
+        assert_eq!(album_suggestions.iter().map(|(_, plays)| *plays).collect::<Vec<_>>(), [1, 1]);
+        assert!(album_suggestions.iter().any(|(name, _)| name.eq_ignore_ascii_case("Radiohead - Pablo Honey")));
         let mut plays = db.member_artist_plays(10, &[artist]).await?;
         plays.sort_by(|a, b| a.1.cmp(&b.1));
         assert_eq!(plays, [(a, "Alice".into(), 3, artist, 3), (b, "Bob".into(), 1, artist, 1)]);
@@ -720,11 +830,16 @@ mod tests {
         let active: Vec<i32> = db.active_users().await?.iter().map(|u| u.id).collect();
         assert!(active.contains(&b) && !active.contains(&a), "{active:?}");
 
+        // Clearing an account must not depend on being able to decode its history.
+        sqlx::query("UPDATE history SET data = $2 WHERE user_id = $1")
+            .bind(a).bind(&b"corrupt history"[..]).execute(&db.0).await?;
         db.delete_user(a).await?;
         let rows = db.who_knows(Kind::Artist, artist, None).await?;
         assert_eq!(rows.iter().map(|r| r.plays).collect::<Vec<_>>(), [2], "only bob is left, with his two listens");
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM user_tracks WHERE user_id = $1").bind(a).fetch_one(&db.0).await?;
         assert_eq!(left, 0);
+        let albums_left: i64 = sqlx::query_scalar("SELECT count(*) FROM user_albums WHERE user_id = $1").bind(a).fetch_one(&db.0).await?;
+        assert_eq!(albums_left, 0);
         db.delete_user(b).await?;
         Ok(())
     }

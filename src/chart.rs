@@ -2,11 +2,17 @@
 //! ListenBrainz's metadata and the Cover Art Archive; the grid is an SVG rendered to PNG. The Edit button under a
 //! chart opens fmbot's settings form and redraws the chart in place.
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use resvg::tiny_skia::{Color, FilterQuality, IntRect, Pixmap, PixmapMut, PixmapPaint, Transform};
 use futures_util::{StreamExt as _, stream};
 use serde_json::Value;
+use tokio::sync::OnceCell;
 use twilight_model::{
     application::{
         command::{Command, CommandType},
@@ -33,7 +39,7 @@ use crate::{
     draw::{FALLBACK, SANS, xml},
     hist::{capitalized, kind_word, mention, now, with_note},
     history::Entry,
-    lb::{Prio, album_key, cover_url, thumb},
+    lb::{album_key, cover_url, thumb},
     stats::{self, DAY},
 };
 
@@ -52,6 +58,10 @@ const SCAN: usize = 200;
 /// this many artist photos it hasn't cached; the rest show the artist's most played album until a later chart caches them.
 const NEW_PHOTOS: usize = 3;
 const COVER_BYTES: usize = 512 * 1024;
+const COVER_TIMEOUT: Duration = Duration::from_secs(3);
+const COVER_BUDGET: Duration = Duration::from_secs(18);
+const COVER_CACHE_BYTES: usize = 16 << 20;
+const METADATA_TTL: Duration = Duration::from_secs(15 * 60);
 /// fmbot's limit: 4 charts per user in 40 s. A filtered 10x10 costs ~15 LB requests of the 30 per 10 s all commands share.
 const PER_WINDOW: u8 = 4;
 const WINDOW: std::time::Duration = std::time::Duration::from_secs(40);
@@ -431,7 +441,7 @@ fn period_name(days: Option<i64>) -> String {
 pub(crate) struct Tile {
     pub lines: Vec<String>,
     pub plays: u32,
-    pub image: Option<String>,
+    image: Option<Arc<CoverImage>>,
 }
 
 /// Side of one square: 300px like fmbot, less for big charts so the PNG stays well under Discord's 10 MB.
@@ -475,19 +485,19 @@ impl Bot {
             }
         };
         let note = (!user.indexed).then_some("This history is still downloading, so counts may be incomplete.");
-        if let Err(e) = self.ingest.update(&user, Prio::Command).await {
+        if let Err(e) = self.ingest.refresh_for_command(&user).await {
             tracing::warn!(error = ?e, "update during chart failed");
         }
+        let from = c.days.map_or(i64::MIN, |d| now() - d * DAY);
         let h = if let Some(guild) = target_guild {
-            match self.load_member(guild, &user).await? {
+            match self.load_member(guild, &user, from).await? {
                 Ok(history) => history,
                 Err(response) => return Ok(with_edit(response)),
             }
         } else {
-            let Some(history) = self.load(&user).await? else { return Ok(with_edit(crate::hist::account_changed())) };
+            let Some(history) = self.load_since(&user, from).await? else { return Ok(with_edit(crate::hist::account_changed())) };
             history
         };
-        let from = c.days.map_or(i64::MIN, |d| now() - d * DAY);
         let slice: Vec<Entry> = stats::range(&h.entries, from, i64::MAX)
             .iter()
             .filter(|e| c.artist.is_none_or(|a| h.artist.get(&e.track) == Some(&a)))
@@ -502,83 +512,107 @@ impl Bot {
         let best = stats::top_pairs(&slice, &key);
         let tracks: Vec<i32> = ranked.iter().map(|(k, _)| best[k].0).collect();
         let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).filter(|a| *a != 0).collect();
-        let track_names = self.db().name_parts(Kind::Track, &tracks).await?;
-        let album_names = self.db().name_parts(Kind::Album, &albums).await?;
-        let artist_names = match c.kind {
-            Kind::Artist => self.db().names(Kind::Artist, &ranked.iter().map(|r| r.0).collect::<Vec<_>>()).await?,
-            _ => HashMap::new(),
+        let artist_ids: Vec<_> = ranked.iter().map(|r| r.0).collect();
+        let names = async {
+            if c.kind == Kind::Artist { self.db().names(Kind::Artist, &artist_ids).await } else { Ok(HashMap::new()) }
         };
+        let (track_names, album_names, artist_names) = tokio::try_join!(
+            self.db().name_parts(Kind::Track, &tracks), self.db().name_parts(Kind::Album, &albums), names,
+        )?;
+        let names = |k: &i32| {
+            let (track, album) = best[k];
+            let (artist, track) = track_names.get(&track).map_or(("", ""), |(a, t)| (a.as_str(), t.as_str()));
+            (artist, track, album_names.get(&album).map(|(_, n)| n.as_str()))
+        };
+        let fetch_started = tokio::time::Instant::now();
+        let deadline = fetch_started + COVER_BUDGET;
+        let mut metadata_requests = Vec::new();
+        for chunk in ranked.chunks(50) {
+            let keys = chunk.iter().map(|(k, _)| best[k]).collect();
+            let items: Vec<_> = chunk.iter().map(|(k, _)| names(k)).collect();
+            metadata_requests.push(async move {
+                let metadata = tokio::time::timeout_at(deadline, self.chart_metadata(c.filtered(), keys, &items)).await;
+                (chunk, metadata)
+            });
+        }
+        let batches = stream::iter(metadata_requests).buffered(1);
+        tokio::pin!(batches);
 
         let lb = &self.ingest.lb;
         let mut tiles = Vec::new();
         let mut photo_fetches = NEW_PHOTOS;
         let px = cell(needed as u32);
-        for chunk in ranked.chunks(50) {
-            let names = |k: &i32| {
-                let (track, album) = best[k];
-                let (artist, track) = track_names.get(&track).map_or(("", ""), |(a, t)| (a.as_str(), t.as_str()));
-                (artist, track, album_names.get(&album).map(|(_, n)| n.as_str()))
+        let skip_missing = c.skip || c.rainbow;
+        let mut unavailable = false;
+        let mut batch = batches.next().await;
+        while let Some((chunk, metadata)) = batch {
+            let Ok(metadata) = metadata else {
+                return Ok(with_edit(reply("Chart metadata took too long. Try again shortly.")));
             };
-            let items: Vec<(&str, &str, Option<&str>)> = chunk.iter().map(|(k, _)| names(k)).collect();
-            let found = lb.lookup_many(&items).await?;
-            // What the lookup found also serves the stats and cards (see `meta`); storing it can't stop the chart.
-            let looked_up: Vec<i32> = chunk.iter().map(|(k, _)| best[k].0).collect();
-            if let Err(e) = self.save_found(&looked_up, &found).await {
-                tracing::warn!(error = ?e, "storing a chart's lookups failed");
-            }
-            let recordings: Vec<&str> = found.iter().filter_map(|m| m["recording_mbid"].as_str()).collect();
-            let releases = lb.recording_releases(&recordings).await?;
+            let metadata = metadata?;
+            let ChartMetadata { found, releases, groups } = &*metadata;
             let release = |m: &Value| m["recording_mbid"].as_str().and_then(|r| releases.get(r)).cloned().unwrap_or_default();
-            let groups = match c.filtered() {
-                true => lb.release_groups(&releases.values().filter_map(|r| r["release_group_mbid"].as_str()).collect::<Vec<_>>()).await?,
-                false => HashMap::new(),
-            };
             let mut candidates = Vec::new();
             for ((k, plays), mapping) in chunk.iter().zip(found) {
-                let release = release(&mapping);
+                let release = release(mapping);
                 // The track's page may show another album (the original of a song heard on a compilation). Then only the
                 // release the lookup matched by album name is this album; its date and type are unknown.
-                let page_is_album = c.kind != Kind::Album || same_album(&mapping, &release);
+                let page_is_album = c.kind != Kind::Album || same_album(mapping, &release);
                 let group = release["release_group_mbid"].as_str().and_then(|g| groups.get(g)).filter(|_| page_is_album);
                 if c.filtered() && !keep(c, group) {
                     continue;
                 }
-                // The release group's cover is the album's main one; the page release's is next best.
-                let cover = match page_is_album {
-                    true => group.and_then(cover_url).or_else(|| cover_url(&release)),
-                    false => cover_url(&mapping),
+                // Keep the matched release as a fallback when the preferred cover is missing or broken.
+                let covers = if page_is_album {
+                    [group.and_then(cover_url), cover_url(&release), cover_url(mapping)]
+                } else {
+                    [cover_url(mapping), None, None]
                 };
                 let lines = match c.kind {
                     Kind::Artist => vec![artist_names.get(k).cloned().unwrap_or_default()],
                     Kind::Album => album_names.get(k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
                     Kind::Track => track_names.get(k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
                 };
-                let photo = if c.kind == Kind::Artist {
-                    let (artist, track, album) = names(k);
-                    let cached = cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", &mapping).0);
-                    match cached {
-                        Some(art) => art.cover,
-                        None if photo_fetches > 0 => {
-                            photo_fetches -= 1;
-                            self.art(Kind::Artist, artist, Some(track), album, mapping).await.cover
-                        }
-                        None => None,
+                let fetch_photo = c.kind == Kind::Artist && photo_fetches > 0
+                    && cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, names(k).0, "", mapping).0).is_none();
+                photo_fetches -= usize::from(fetch_photo);
+                let names = &names;
+                let photo = async move {
+                    if c.kind != Kind::Artist {
+                        return None;
                     }
-                } else {
-                    None
+                    let (artist, track, album) = names(k);
+                    if !fetch_photo {
+                        return cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", mapping).0)
+                            .and_then(|art| art.cover);
+                    }
+                    self.art(Kind::Artist, artist, Some(track), album, mapping.clone()).await.cover
                 };
-                candidates.push((Tile { lines, plays: *plays, image: None }, photo, cover));
-                if !(c.skip || c.rainbow) && candidates.len() == needed - tiles.len() {
+                candidates.push((Tile { lines, plays: *plays, image: None }, photo, covers));
+                if !skip_missing && candidates.len() == needed - tiles.len() {
                     break;
                 }
             }
-            let next = download_tiles(lb, candidates, px, c.skip || c.rainbow, needed - tiles.len()).await;
-            tiles.extend(next);
-            if tiles.len() == needed {
-                break;
+            let remaining = needed - tiles.len();
+            let needs_another_batch = candidates.len() < remaining;
+            let download = download_tiles(lb, &self.chart_cache.covers, candidates, px, skip_missing, remaining, deadline);
+            if needs_another_batch {
+                let ((group, failed), following) = tokio::join!(download, batches.next());
+                tiles.extend(group);
+                unavailable |= failed;
+                batch = following;
+            } else {
+                let (group, failed) = download.await;
+                tiles.extend(group);
+                unavailable |= failed;
+                if tiles.len() == needed { break; }
+                batch = batches.next().await;
             }
         }
         if tiles.len() < needed {
+            if unavailable || tokio::time::Instant::now() >= deadline {
+                return Ok(with_edit(reply("Some covers are temporarily unavailable. Try again shortly.")));
+            }
             let what = match c.filtered() || c.skip || c.rainbow || c.artist.is_some() {
                 true => format!("{} that match these settings", kind_word(c.kind)),
                 false => kind_word(c.kind).to_owned(),
@@ -591,8 +625,11 @@ impl Bot {
             return Ok(with_edit(with_note(reply(text), note)));
         }
         let missing = tiles.iter().filter(|t| t.image.is_none()).count();
+        let fetch_ms = fetch_started.elapsed().as_millis();
         let drawn = c.clone();
+        let render_started = Instant::now();
         let png = tokio::task::spawn_blocking(move || render(&drawn, tiles)).await??;
+        tracing::debug!(fetch_ms, render_ms = render_started.elapsed().as_millis(), tiles = needed, missing, "chart completed");
 
         let mut settings = Vec::new();
         if let Some(a) = c.artist {
@@ -606,7 +643,7 @@ impl Bot {
         }
         settings.extend(c.skip.then(|| format!("{} without an image skipped", capitalized(kind_word(c.kind)))));
         settings.extend(c.rainbow.then(|| "Rainbow sorted".to_owned()));
-        let total = h.entries.len() as i64 + user.count_offset();
+        let total = i64::from(h.listens) + user.count_offset();
         let mut footer = format!("{} has {total} listens", user.lb_name);
         if missing > 0 {
             footer.push_str(&format!(" · {missing} without a cover"));
@@ -632,28 +669,297 @@ impl Bot {
     }
 }
 
-async fn download_tiles(
-    lb: &crate::lb::Lb, candidates: Vec<(Tile, Option<String>, Option<String>)>, px: u32, skip_missing: bool, needed: usize,
-) -> Vec<Tile> {
-    stream::iter(candidates)
-        .map(|(mut tile, photo, cover)| async move {
-            let cover = cover.filter(|url| Some(url) != photo.as_ref());
-            for url in photo.into_iter().chain(cover) {
-                match lb.image_data_uri(&thumb(&url, px), COVER_BYTES).await {
-                    Ok(image) => {
-                        tile.image = Some(image);
-                        break;
-                    }
-                    Err(e) => tracing::debug!(error = ?e, "chart cover failed"),
+#[derive(Default)]
+pub(crate) struct ChartCache {
+    covers: CoverCache,
+    metadata: Mutex<HashMap<(bool, Vec<(i32, i32)>), (Instant, Arc<ChartMetadata>)>>,
+}
+
+struct ChartMetadata {
+    found: Vec<Value>,
+    releases: HashMap<String, Value>,
+    groups: HashMap<String, Value>,
+}
+
+impl Bot {
+    async fn chart_metadata(
+        &self, filtered: bool, keys: Vec<(i32, i32)>, items: &[(&str, &str, Option<&str>)],
+    ) -> Result<Arc<ChartMetadata>> {
+        let key = (filtered, keys);
+        if let Some((_, metadata)) = self.chart_cache.metadata.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < METADATA_TTL) {
+            return Ok(metadata.clone());
+        }
+        let lb = &self.ingest.lb;
+        let found = lb.lookup_many(items).await?;
+        let tracks: Vec<_> = key.1.iter().map(|&(track, _)| track).collect();
+        let releases = async {
+            let mut recordings: Vec<_> = found.iter().filter_map(|m| m["recording_mbid"].as_str()).collect();
+            recordings.sort_unstable();
+            recordings.dedup();
+            let releases = lb.recording_releases(&recordings).await?;
+            let groups = if filtered {
+                let mut ids: Vec<_> = releases.values().filter_map(|r| r["release_group_mbid"].as_str()).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                lb.release_groups(&ids).await?
+            } else {
+                HashMap::new()
+            };
+            Ok::<_, anyhow::Error>((releases, groups))
+        };
+        let (saved, releases) = tokio::join!(self.save_found(&tracks, &found), releases);
+        if let Err(e) = saved {
+            tracing::warn!(error = ?e, "storing a chart's lookups failed");
+        }
+        let (releases, groups) = releases?;
+        let metadata = Arc::new(ChartMetadata { found, releases, groups });
+        let mut cache = self.chart_cache.metadata.lock().unwrap();
+        if cache.len() >= 64
+            && let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(key, (Instant::now(), metadata.clone()));
+        Ok(metadata)
+    }
+}
+
+struct CoverImage {
+    pixels: Pixmap,
+    opaque: bool,
+    color: [f32; 3],
+}
+
+const COVER_PAINT: PixmapPaint = PixmapPaint {
+    opacity: 1.0, blend_mode: resvg::tiny_skia::BlendMode::SourceOver, quality: FilterQuality::Bilinear,
+};
+
+impl CoverImage {
+    fn new(image: Pixmap, max_edge: u32) -> Arc<Self> {
+        let color = average(&image);
+        let edge = image.width().min(image.height());
+        let x = (image.width() - edge) / 2;
+        let y = (image.height() - edge) / 2;
+        let size = edge.min(max_edge);
+        let pixels = if size == image.width() && size == image.height() {
+            image
+        } else if size == edge {
+            let rect = IntRect::from_xywh(x as i32, y as i32, size, size).unwrap();
+            image.clone_rect(rect).unwrap()
+        } else {
+            let mut pixels = Pixmap::new(size, size).expect("valid decoded cover dimensions");
+            let scale = size as f32 / edge as f32;
+            let transform = Transform::from_row(scale, 0., 0., scale, -(x as f32) * scale, -(y as f32) * scale);
+            pixels.draw_pixmap(0, 0, image.as_ref(), &COVER_PAINT, transform, None);
+            pixels
+        };
+        let opaque = pixels.pixels().iter().all(|pixel| pixel.alpha() == 255);
+        Arc::new(Self { pixels, opaque, color })
+    }
+}
+
+enum CoverResult<T = CoverImage> {
+    Image(Arc<T>),
+    Missing,
+    Unavailable,
+}
+
+struct CoverSource {
+    kind: String,
+    bytes: Vec<u8>,
+    // Keep the last prepared size for repeated charts without holding a bitmap for every grid size.
+    tile: Mutex<(u32, Arc<CoverImage>)>,
+    resize: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl CoverSource {
+    fn prepared_tile(&self, px: u32) -> Option<Arc<CoverImage>> {
+        let (size, tile) = &*self.tile.lock().unwrap();
+        (*size == px || (tile.pixels.width() < *size && tile.pixels.width() <= px)).then(|| tile.clone())
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.bytes.len() + self.tile.lock().unwrap().1.pixels.data().len()
+    }
+}
+
+#[derive(Default)]
+struct CoverEntry {
+    result: OnceCell<(Instant, CoverResult<CoverSource>)>,
+    load: Arc<tokio::sync::Mutex<()>>,
+}
+
+type Cover = Arc<CoverEntry>;
+
+#[derive(Clone, Default)]
+struct CoverCache(Arc<Mutex<HashMap<String, Cover>>>);
+
+impl CoverCache {
+    async fn get(&self, lb: &crate::lb::Lb, url: String, px: u32) -> CoverResult {
+        let cell = {
+            let mut cache = self.0.lock().unwrap();
+            if cache.len() >= 256 {
+                cache.retain(|_, cell| cell.result.get().is_some() || Arc::strong_count(cell) > 1);
+            }
+            let cell = cache.entry(url.clone()).or_default();
+            if let Some((at, image)) = cell.result.get() {
+                let ttl = match image {
+                    CoverResult::Image(_) => Duration::from_secs(6 * 3600),
+                    CoverResult::Missing => Duration::from_secs(30),
+                    CoverResult::Unavailable => Duration::ZERO,
+                };
+                if at.elapsed() >= ttl {
+                    *cell = Arc::default();
                 }
             }
-            tile
+            cell.clone()
+        };
+        if cell.result.get().is_none() {
+            let load = async {
+                let guard = cell.load.clone().lock_owned().await;
+                if cell.result.get().is_some() {
+                    return;
+                }
+                match lb.image_bytes(&url, COVER_BYTES).await {
+                    Ok((kind, bytes)) => {
+                        let cache = self.clone();
+                        let entry = cell.clone();
+                        let url = url.clone();
+                        // Once downloaded, publish from the worker even if the chart stops waiting.
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _guard = guard;
+                            let image = crate::lb::decode_cover(&kind, &bytes)
+                                .map(|image| Arc::new(CoverSource {
+                                    kind, bytes, tile: Mutex::new((px, CoverImage::new(image, px))), resize: Default::default(),
+                                }))
+                                .map_err(crate::lb::ImageFetchError::Invalid);
+                            cache.publish_cover(&url, &entry, image);
+                        }).await;
+                    }
+                    Err(error) => self.publish_cover(&url, &cell, Err(error)),
+                }
+            };
+            if tokio::time::timeout(COVER_TIMEOUT, load).await.is_err() {
+                return CoverResult::Unavailable;
+            }
+        }
+        let Some((_, image)) = cell.result.get() else { return CoverResult::Unavailable };
+        let source = match image {
+            CoverResult::Image(source) => source,
+            CoverResult::Missing => return CoverResult::Missing,
+            CoverResult::Unavailable => return CoverResult::Unavailable,
+        };
+        if let Some(tile) = source.prepared_tile(px) {
+            return CoverResult::Image(tile);
+        }
+        let resize = async {
+            let guard = source.resize.clone().lock_owned().await;
+            if let Some(tile) = source.prepared_tile(px) {
+                return Ok(tile);
+            }
+            let source = source.clone();
+            let cache = self.clone();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                // The resize and its result survive a caller timing out or canceling.
+                let _guard = guard;
+                let image = crate::lb::decode_cover(&source.kind, &source.bytes)?;
+                let tile = CoverImage::new(image, px);
+                let mut entries = cache.0.lock().unwrap();
+                *source.tile.lock().unwrap() = (px, tile.clone());
+                Self::prune(&mut entries);
+                Ok(tile)
+            }).await?
+        };
+        match tokio::time::timeout(COVER_TIMEOUT, resize).await {
+            Ok(Ok(tile)) => CoverResult::Image(tile),
+            _ => CoverResult::Unavailable,
+        }
+    }
+
+    fn publish_cover(&self, url: &str, cell: &Cover, result: Result<Arc<CoverSource>, crate::lb::ImageFetchError>) {
+        use crate::lb::ImageFetchError;
+        let result = match result {
+            Ok(source) => CoverResult::Image(source),
+            Err(error) => {
+                tracing::debug!(?error, "chart cover failed");
+                match error {
+                    ImageFetchError::Unavailable(_) => CoverResult::Unavailable,
+                    ImageFetchError::Missing(_) | ImageFetchError::Invalid(_) => CoverResult::Missing,
+                }
+            }
+        };
+        let unavailable = matches!(result, CoverResult::Unavailable);
+        let mut cache = self.0.lock().unwrap();
+        let published = cell.result.set((Instant::now(), result));
+        debug_assert!(published.is_ok());
+        if unavailable && cache.get(url).is_some_and(|cached| Arc::ptr_eq(cached, cell)) {
+            cache.remove(url);
+        }
+        Self::prune(&mut cache);
+    }
+
+    fn prune(cache: &mut HashMap<String, Cover>) {
+        let mut bytes = cache.values().filter_map(|cell| match &cell.result.get()?.1 {
+            CoverResult::Image(source) => Some(source.stored_bytes()),
+            _ => None,
+        }).sum::<usize>();
+        while bytes > COVER_CACHE_BYTES || cache.len() > 256 {
+            let Some(oldest) = cache.iter().filter_map(|(url, cell)| Some((cell.result.get()?.0, url)))
+                .min_by_key(|(at, _)| *at).map(|(_, url)| url.clone()) else { break };
+            if let Some(old) = cache.remove(&oldest)
+                && let Some((_, CoverResult::Image(source))) = old.result.get()
+            {
+                bytes = bytes.saturating_sub(source.stored_bytes());
+            }
+        }
+    }
+}
+
+async fn download_tiles(
+    lb: &crate::lb::Lb, cache: &CoverCache,
+    candidates: Vec<(Tile, impl Future<Output = Option<String>>, [Option<String>; 3])>,
+    px: u32, skip_missing: bool, needed: usize, deadline: tokio::time::Instant,
+) -> (Vec<Tile>, bool) {
+    let downloads = stream::iter(candidates.into_iter().enumerate())
+        .map(|(index, (mut tile, photo, covers))| async move {
+            let (image, unavailable) = tokio::time::timeout_at(deadline, async {
+                let mut unavailable = false;
+                let mut attempted = Vec::new();
+                for source in photo.await.into_iter().chain(covers.into_iter().flatten()) {
+                    let url = thumb(&source, px);
+                    if attempted.contains(&url) {
+                        continue;
+                    }
+                    attempted.push(url.clone());
+                    match cache.get(lb, url, px).await {
+                        CoverResult::Image(image) => return (Some(image), false),
+                        CoverResult::Unavailable => unavailable = true,
+                        CoverResult::Missing => {}
+                    }
+                }
+                (None, unavailable)
+            }).await.unwrap_or((None, true));
+            tile.image = image;
+            (index, tile, unavailable)
         })
-        .buffered(16)
-        .filter(|tile| std::future::ready(!skip_missing || tile.image.is_some()))
-        .take(needed)
-        .collect()
-        .await
+        .buffer_unordered(16);
+    tokio::pin!(downloads);
+    let (mut ready, mut ordered, mut next) = (BTreeMap::new(), Vec::new(), 0);
+    let mut unavailable = false;
+    while let Some((index, tile, failed)) = downloads.next().await {
+        unavailable |= failed;
+        ready.insert(index, tile);
+        while let Some(tile) = ready.remove(&next) {
+            next += 1;
+            if !skip_missing || tile.image.is_some() {
+                ordered.push(tile);
+                if ordered.len() == needed {
+                    return (ordered, unavailable);
+                }
+            }
+        }
+    }
+    (ordered, unavailable)
 }
 
 /// Whether the release on a track's page is the album the lookup matched. Both use MusicBrainz's spelling ("…And
@@ -686,24 +992,89 @@ fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Vec<u8>> {
     if c.rainbow {
         rainbow(&mut tiles);
     }
-    crate::draw::png(&svg(c, &tiles))
+    let px = cell(c.cols * c.rows);
+    let mut canvas = Pixmap::new(c.cols * px, c.rows * px).context("empty chart")?;
+    canvas.fill(Color::from_rgba8(23, 21, 43, 255));
+    let stride = canvas.width() as usize * 4;
+    for (i, tile) in tiles.iter().enumerate() {
+        let Some(cover) = &tile.image else { continue };
+        let scale = px as f32 / cover.pixels.width() as f32;
+        let x = i as u32 % c.cols * px;
+        let y = i as u32 / c.cols * px;
+        if cover.opaque && cover.pixels.width() == px {
+            let row_bytes = px as usize * 4;
+            let offset = y as usize * stride + x as usize * 4;
+            let rows = canvas.data_mut()[offset..].chunks_mut(stride);
+            for (source, dest) in cover.pixels.data().chunks_exact(row_bytes).zip(rows) {
+                dest[..row_bytes].copy_from_slice(source);
+            }
+            continue;
+        }
+        let transform = Transform::from_row(scale, 0., 0., scale, x as f32, y as f32);
+        canvas.draw_pixmap(0, 0, cover.pixels.as_ref(), &COVER_PAINT, transform, None);
+    }
+    paint_labels(c, &tiles, &mut canvas, px)?;
+    encode_chart(canvas)
+}
+
+fn paint_labels(c: &Chart, tiles: &[Tile], canvas: &mut Pixmap, px: u32) -> Result<()> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    if workers == 1 || tiles.len() < 36 || c.rows == 1 {
+        return crate::draw::paint(&svg(c, tiles), &mut canvas.as_mut());
+    }
+    let width = canvas.width();
+    let band_rows = (c.rows as usize).div_ceil(workers);
+    let band_tiles = band_rows * c.cols as usize;
+    let stride = width as usize * 4;
+    // Each strip owns whole rows of the canvas, so blending never writes across workers.
+    std::thread::scope(|scope| -> Result<()> {
+        let tasks: Vec<_> = canvas.data_mut().chunks_mut(band_rows * px as usize * stride)
+            .zip(tiles.chunks(band_tiles))
+            .map(|(pixels, tiles)| scope.spawn(move || {
+                let height = (pixels.len() / stride) as u32;
+                let mut strip = PixmapMut::from_bytes(pixels, width, height).context("invalid chart strip")?;
+                crate::draw::paint(&svg(c, tiles), &mut strip)
+            }))
+            .collect();
+        for task in tasks {
+            task.join().map_err(|_| anyhow::anyhow!("chart label worker panicked"))??;
+        }
+        Ok(())
+    })
+}
+
+fn encode_chart(canvas: Pixmap) -> Result<Vec<u8>> {
+    let (width, height) = (canvas.width(), canvas.height());
+    // The chart background is opaque. Emit RGB without copying or unpremultiplying the canvas.
+    let mut pixels = canvas.take();
+    for i in 1..pixels.len() / 4 {
+        pixels.copy_within(i * 4..i * 4 + 3, i * 3);
+    }
+    pixels.truncate(width as usize * height as usize * 3);
+
+    let mut output = Vec::new();
+    let mut encoder = png::Encoder::new(&mut output, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_compression(png::Compression::Fastest);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&pixels)?;
+    writer.finish()?;
+    Ok(output)
 }
 
 fn svg(c: &Chart, tiles: &[Tile]) -> String {
     let px = cell(c.cols * c.rows);
-    let (w, h, p) = (c.cols * px, c.rows * px, px as f32);
+    let (w, h, p) = (c.cols * px, (tiles.len() as u32).div_ceil(c.cols) * px, px as f32);
     let k = p / 300.0;
     let mut s = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" font-family="{SANS}, {FALLBACK}">
 <defs><linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.78"/></linearGradient></defs>
-<rect width="{w}" height="{h}" fill="#17152b"/>
 "##
     );
     for (i, t) in tiles.iter().enumerate() {
         let (x, y) = ((i as u32 % c.cols * px) as f32, (i as u32 / c.cols * px) as f32);
-        match &t.image {
-            Some(uri) => s.push_str(&format!(r#"<image x="{x}" y="{y}" width="{p}" height="{p}" preserveAspectRatio="xMidYMid slice" href="{uri}"/>"#)),
-            None => s.push_str(&format!(r##"<rect x="{x}" y="{y}" width="{p}" height="{p}" fill="#2a2647" stroke="#17152b"/>"##)),
+        if t.image.is_none() {
+            s.push_str(&format!(r##"<rect x="{x}" y="{y}" width="{p}" height="{p}" fill="#2a2647" stroke="#17152b"/>"##));
         }
         // A square without a cover always shows its name; it would be blank otherwise.
         let mut lines: Vec<(String, f32)> = match c.titles || t.image.is_none() {
@@ -750,19 +1121,21 @@ fn fit(s: &str, width: f32, size: f32) -> String {
 /// fmbot's rainbow order: colorful covers by hue, then grey ones from dark to light, then squares without a cover.
 fn rainbow(tiles: &mut [Tile]) {
     tiles.sort_by_cached_key(|t| {
-        let Some((hue, saturation, lightness)) = t.image.as_deref().and_then(average).map(hsl) else { return (2, 0, 0) };
+        let Some((hue, saturation, lightness)) = t.image.as_ref().map(|image| hsl(image.color)) else { return (2, 0, 0) };
         let (hue, lightness) = ((hue * 10.0) as i32, (lightness * 1000.0) as i32);
         if saturation < 0.15 { (1, lightness, 0) } else { (0, hue, lightness) }
     });
 }
 
-/// Average color of an image (0–1 RGB), from an 8x8 render of it.
-fn average(uri: &str) -> Option<[f32; 3]> {
-    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" preserveAspectRatio="none" href="{uri}"/></svg>"#);
-    let pixmap = crate::draw::pixmap(&svg).ok()?;
-    let n = pixmap.pixels().len() as f32 * 255.0;
-    let sum = pixmap.pixels().iter().fold([0.0; 3], |s, p| [s[0] + f32::from(p.red()), s[1] + f32::from(p.green()), s[2] + f32::from(p.blue())]);
-    Some(sum.map(|v| v / n))
+/// Keep the same small, uncropped color sample used by the rainbow sort.
+fn average(image: &Pixmap) -> [f32; 3] {
+    let mut sample = Pixmap::new(8, 8).unwrap();
+    let transform = Transform::from_scale(8. / image.width() as f32, 8. / image.height() as f32);
+    sample.draw_pixmap(0, 0, image.as_ref(), &COVER_PAINT, transform, None);
+    let sum = sample.pixels().iter().fold([0.0; 3], |s, p| {
+        [s[0] + f32::from(p.red()), s[1] + f32::from(p.green()), s[2] + f32::from(p.blue())]
+    });
+    sum.map(|v| v / (64. * 255.))
 }
 
 /// (hue in degrees, saturation, lightness) of an RGB color.
@@ -785,6 +1158,115 @@ fn hsl([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_decode_populates_the_cache_after_a_timeout() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/cover", listener.local_addr()?);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                assert!(socket.read(&mut [0; 1024]).await? > 0);
+                let png = Pixmap::new(250, 250).unwrap().encode_png()?;
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                socket.write_all(headers.as_bytes()).await?;
+                socket.write_all(&png).await?;
+                anyhow::Ok(())
+            });
+            let lb = crate::lb::Lb::with_base(&url, String::new());
+            let cache = CoverCache::default();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            ready.await?;
+            let first = cache.get(&lb, url.clone(), cell(49)).await;
+            release.send(())?;
+            worker.await?;
+            server.await??;
+            assert!(matches!(first, CoverResult::Unavailable));
+            let CoverResult::Image(tile) = cache.get(&lb, url, cell(49)).await else {
+                panic!("expected a cover without a second HTTP request")
+            };
+            assert_eq!(tile.pixels.width(), cell(49));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn canceling_a_chart_does_not_release_its_pending_resize() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?.block_on(async {
+            let pixmap = Pixmap::new(250, 250).unwrap();
+            let source = Arc::new(CoverSource {
+                kind: "image/png".into(), bytes: pixmap.encode_png()?,
+                tile: Mutex::new((cell(49), CoverImage::new(pixmap, cell(49)))), resize: Default::default(),
+            });
+            let url = "http://127.0.0.1:1/cover";
+            let lb = crate::lb::Lb::with_base(url, String::new());
+            let cache = CoverCache::default();
+            let entry = CoverEntry {
+                result: OnceCell::new_with(Some((Instant::now(), CoverResult::Image(source.clone())))),
+                ..Default::default()
+            };
+            cache.0.lock().unwrap().insert(url.into(), Arc::new(entry));
+
+            // Queue the resize behind a blocked worker so the first get can be canceled deterministically.
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            ready.await?;
+            let mut first = Box::pin(cache.get(&lb, url.into(), cell(64)));
+            let first_pending = futures_util::poll!(&mut first).is_pending();
+            drop(first);
+            let owned_by_worker = source.resize.try_lock().is_err();
+            let mut second = Box::pin(cache.get(&lb, url.into(), cell(64)));
+            let second_pending = futures_util::poll!(&mut second).is_pending();
+            release.send(())?;
+            worker.await?;
+
+            assert!(first_pending && second_pending);
+            assert!(owned_by_worker, "the resize must hold the lock after its caller is canceled");
+            let CoverResult::Image(tile) = second.await else { panic!("expected the pending resize") };
+            assert_eq!(tile.pixels.width(), cell(64));
+            assert!(Arc::ptr_eq(&tile, &source.prepared_tile(cell(64)).unwrap()));
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn resizing_reuses_the_downloaded_thumbnail() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/cover", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            assert!(socket.read(&mut [0; 1024]).await? > 0);
+            let png = Pixmap::new(250, 250).unwrap().encode_png()?;
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+            socket.write_all(headers.as_bytes()).await?;
+            socket.write_all(&png).await?;
+            anyhow::Ok(())
+        });
+        let lb = crate::lb::Lb::with_base(&url, String::new());
+        let cache = CoverCache::default();
+        let CoverResult::Image(first) = cache.get(&lb, url.clone(), cell(49)).await else { panic!("expected first cover") };
+        server.await??;
+        let (CoverResult::Image(second), CoverResult::Image(repeat)) = tokio::join!(
+            cache.get(&lb, url.clone(), cell(64)),
+            cache.get(&lb, url, cell(64)),
+        ) else { panic!("expected both charts to have the resized cover") };
+        assert_eq!((first.pixels.width(), second.pixels.width()), (cell(49), cell(64)));
+        assert!(Arc::ptr_eq(&second, &repeat));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn image_filter_backfills_failed_oversized_and_corrupt_covers() -> Result<()> {
@@ -819,14 +1301,84 @@ mod tests {
             anyhow::Ok(())
         });
         let lb = crate::lb::Lb::with_base(&base, String::new());
-        let candidates = ["/missing", "/oversized", "/corrupt", "/ok"].into_iter().map(|path| (
-            Tile { lines: vec![path.to_owned()], plays: 1, image: None }, None, Some(format!("{base}{path}")),
-        )).collect();
-        let tiles = download_tiles(&lb, candidates, 250, true, 1).await;
-        assert_eq!(tiles[0].lines, ["/ok"]);
-        assert!(tiles[0].image.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        let candidates = ["/missing", "/oversized", "/corrupt", "/ok", "/ok"].into_iter().enumerate().map(|(i, path)| {
+            let backup = (i == 0).then(|| format!("{base}/ok"));
+            (Tile { lines: vec![path.to_owned()], plays: 1, image: None }, std::future::ready(None), [
+                Some(format!("{base}{path}")), backup, None,
+            ])
+        }).collect();
+        let cache = CoverCache::default();
+        let (tiles, unavailable) = download_tiles(&lb, &cache, candidates, 250, true, 2, tokio::time::Instant::now() + COVER_BUDGET).await;
+        assert!(!unavailable);
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0].lines, ["/missing"]);
+        assert_eq!(tiles[1].lines, ["/ok"]);
+        let image = tiles[0].image.as_ref().unwrap();
+        assert_eq!(image.pixels.width(), 1);
+        assert!(Arc::ptr_eq(image, tiles[1].image.as_ref().unwrap()));
+        server.await??;
+        let CoverResult::Image(cached) = cache.get(&lb, format!("{base}/ok"), 250).await else { panic!("expected cached cover") };
+        assert!(Arc::ptr_eq(image, &cached));
+        assert!(matches!(cache.get(&lb, format!("{base}/missing"), 250).await, CoverResult::Missing));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn temporary_cover_error_reaches_the_chart_and_is_retried() -> Result<()> {
+        cover_retries_after(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        cover_retries_after(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await
+    }
+
+    async fn cover_retries_after(response: &'static [u8]) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/cover", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            first.read(&mut request).await?;
+            first.write_all(response).await?;
+            let (mut second, _) = listener.accept().await?;
+            second.read(&mut request).await?;
+            let png = swatch(1, 2, 3).encode_png()?;
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+            second.write_all(headers.as_bytes()).await?;
+            second.write_all(&png).await?;
+            anyhow::Ok(())
+        });
+        let lb = crate::lb::Lb::with_base(&url, String::new());
+        let cache = CoverCache::default();
+        let candidate = || vec![(Tile { lines: Vec::new(), plays: 1, image: None }, std::future::ready(None), [Some(url.clone()), None, None])];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (tiles, unavailable) = download_tiles(&lb, &cache, candidate(), 250, true, 1, deadline).await;
+        assert!(tiles.is_empty() && unavailable);
+        let (tiles, unavailable) = download_tiles(&lb, &cache, candidate(), 250, true, 1, deadline).await;
+        assert_eq!(tiles.len(), 1);
+        assert!(!unavailable);
         server.await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_cover_keeps_its_rank_without_stalling_other_downloads() {
+        let lb = crate::lb::Lb::with_base("http://127.0.0.1:1", String::new());
+        let progress = tokio::sync::Notify::new();
+        let candidates = (0..17).map(|index| {
+            let progress = &progress;
+            let photo = async move {
+                if index == 0 { progress.notified().await; }
+                if index == 16 { progress.notify_one(); }
+                None
+            };
+            (Tile { lines: Vec::new(), plays: index, image: None }, photo, [None, None, None])
+        }).collect();
+        let cache = CoverCache::default();
+        let deadline = tokio::time::Instant::now() + COVER_BUDGET;
+        let tiles = tokio::time::timeout(
+            Duration::from_secs(1), download_tiles(&lb, &cache, candidates, 250, false, 17, deadline),
+        ).await.expect("a slow first cover must not stall later candidates");
+        assert!(tiles.0.iter().map(|tile| tile.plays).eq(0..17));
+        assert!(!tiles.1);
     }
 
     #[test]
@@ -921,17 +1473,15 @@ mod tests {
         assert_eq!(cell(100), 154);
     }
 
-    /// A solid-color PNG as a `data:` URI.
-    fn swatch(r: u8, g: u8, b: u8) -> String {
-        use base64::Engine;
-        let mut p = resvg::tiny_skia::Pixmap::new(40, 40).unwrap();
-        p.fill(resvg::tiny_skia::Color::from_rgba8(r, g, b, 255));
-        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(p.encode_png().unwrap()))
+    fn swatch(r: u8, g: u8, b: u8) -> Pixmap {
+        let mut p = Pixmap::new(40, 40).unwrap();
+        p.fill(Color::from_rgba8(r, g, b, 255));
+        p
     }
 
     #[test]
     fn renders_a_rainbow_chart() {
-        let tile = |name: &str, image: Option<String>| Tile { lines: vec!["Artist & <Co>".into(), name.into()], plays: 12, image };
+        let tile = |name: &str, image: Option<Pixmap>| Tile { lines: vec!["Artist & <Co>".into(), name.into()], plays: 12, image: image.map(|pixels| CoverImage::new(pixels, 300)) };
         let tiles = vec![
             tile("Blue", Some(swatch(20, 40, 230))),
             tile("No cover", None),
@@ -945,11 +1495,55 @@ mod tests {
         assert_eq!(order, ["Red", "Blue", "Grey", "No cover"]);
         c.titles = true;
         let png = render(&c, tiles).unwrap();
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let pixmap = Pixmap::decode_png(&png).unwrap();
+        assert_eq!(pixmap.pixel(75, 75).unwrap().red(), 230);
+        assert_eq!(pixmap.pixel(375, 75).unwrap().blue(), 230);
+        assert_eq!(pixmap.pixel(75, 375).unwrap().red(), 128);
         // For a look: CHART_OUT=/path/to.png cargo test chart
         if let Ok(path) = std::env::var("CHART_OUT") {
             std::fs::write(path, &png).unwrap();
         }
+    }
+
+    #[test]
+    fn square_cover_stays_centered_and_is_scaled_once() {
+        use resvg::tiny_skia::{Paint, Rect};
+        let mut image = Pixmap::new(600, 400).unwrap();
+        image.fill(Color::from_rgba8(200, 20, 10, 255));
+        let paint = Paint { shader: resvg::tiny_skia::Shader::SolidColor(Color::from_rgba8(15, 20, 210, 255)), ..Paint::default() };
+        image.fill_rect(Rect::from_xywh(150.0, 0.0, 300.0, 400.0).unwrap(), &paint, Transform::identity(), None);
+        let cover = CoverImage::new(image, 160);
+        assert_eq!((cover.pixels.width(), cover.pixels.height()), (160, 160));
+        assert_eq!(cover.pixels.pixel(5, 80).unwrap().red(), 200);
+        assert_eq!(cover.pixels.pixel(80, 80).unwrap().blue(), 210);
+        assert_eq!(cover.pixels.pixel(155, 80).unwrap().red(), 200);
+    }
+
+    #[test]
+    fn large_chart_keeps_cover_and_label_alignment() -> Result<()> {
+        let (chart, _) = parse(Kind::Album, "10x10 pc");
+        let px = cell(100);
+        let covers = [35, 95].map(|red| {
+            let mut pixels = Pixmap::new(px, px).unwrap();
+            pixels.fill(Color::from_rgba8(red, 30, 180, 255));
+            CoverImage::new(pixels, px)
+        });
+        let tiles = (0..100).map(|i| Tile {
+            lines: vec!["Artist".into(), "Album".into()],
+            plays: i as u32,
+            image: Some(covers[(i / 10) % 2].clone()),
+        }).collect();
+        let png = render(&chart, tiles)?;
+        assert!(png.len() < 9 << 20);
+        let pixels = Pixmap::decode_png(&png)?;
+        for row in 0..10 {
+            let y = row * px;
+            assert_eq!(pixels.pixel(px / 2, y + px / 2).unwrap().red(), [35, 95][row as usize % 2]);
+            assert!((y + px - 40..y + px).any(|y| {
+                (px / 4..px * 3 / 4).any(|x| pixels.pixel(x, y).unwrap().red() > 225)
+            }), "missing label on row {row}");
+        }
+        Ok(())
     }
 
     /// Real APIs and covers: `cargo test -- --ignored live_chart --nocapture` (the lookup also needs `LB_TOKEN`).
@@ -957,6 +1551,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_chart() {
+        crate::draw::fonts();
         let lb = crate::lb::Lb::new(std::env::var("LB_TOKEN").unwrap_or_default());
         let roads = "ab6cc25d-f8a9-428b-805d-13bd84a76731";
         let release = lb.recording_releases(&[roads]).await.unwrap().remove(roads).unwrap();
@@ -981,13 +1576,21 @@ mod tests {
             let px = cell(side * side);
             let covers: Vec<String> = albums.iter().cycle().take((side * side) as usize).map(|a| thumb(&a.cover, px)).collect();
             let started = std::time::Instant::now();
-            let images: Vec<Option<String>> = stream::iter(covers).map(|u| { let lb = &lb; async move { lb.image_data_uri(&u, super::COVER_BYTES).await.ok() } }).buffered(16).collect().await;
+            let cache = CoverCache::default();
+            let images: Vec<_> = stream::iter(covers).map(|url| async {
+                match cache.get(&lb, url, px).await {
+                    CoverResult::Image(image) => Some(image),
+                    _ => None,
+                }
+            }).buffered(16).collect().await;
             let fetched = started.elapsed();
+            let decoded = images.iter().filter(|image| image.is_some()).count();
+            assert!(decoded > 0, "no cover downloaded and decoded");
             let tiles = albums.iter().cycle().zip(images).map(|(a, image)| Tile { lines: a.label.split(" - ").map(str::to_owned).collect(), plays: 42, image }).collect();
             let (c, _) = parse(Kind::Album, &format!("{name} pc rainbow"));
             let started = std::time::Instant::now();
             let png = render(&c, tiles).unwrap();
-            println!("{name}: {} covers fetched in {fetched:?}, drawn in {:?}, {} KB", side * side, started.elapsed(), png.len() / 1024);
+            println!("{name}: {decoded}/{} covers fetched in {fetched:?}, drawn in {:?}, {} KB", side * side, started.elapsed(), png.len() / 1024);
             assert!(png.len() < 9 << 20, "{name} is {} bytes; Discord takes 10 MB", png.len());
             if let Ok(dir) = std::env::var("CHART_OUT") {
                 std::fs::write(format!("{dir}/live-{name}.png"), &png).unwrap();

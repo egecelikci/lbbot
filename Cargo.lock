@@ -1262,6 +1262,7 @@ dependencies = [
  "chacha20poly1305",
  "futures-util",
  "jiff",
+ "png",
  "reqwest",
  "resvg",
  "rustls",

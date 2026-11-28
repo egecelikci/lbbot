@@ -10,18 +10,32 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use futures_util::{StreamExt, stream};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     db::{Db, User},
     history::Entry,
-    lb::{Lb, Listen, PAGE, Prio},
+    lb::{Lb, Listen, PAGE, Prio, RequestFailure},
 };
+
+const REFRESH_TTL: Duration = Duration::from_secs(30);
+const COMMAND_FETCH_LIMIT: Duration = Duration::from_secs(5);
+const SCHEDULED_FETCH_LIMIT: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+enum Refresh {
+    Skipped,
+    Complete(usize),
+    TimedOut { added: usize, last_failure: Option<RequestFailure> },
+    Failed { added: usize, error: anyhow::Error },
+}
 
 pub struct Ingest {
     pub db: Db,
     pub lb: Lb,
     busy: Mutex<HashSet<i64>>,
+    recent: Mutex<HashMap<i32, std::time::Instant>>,
     /// Full indexes processed at the same time: download and parse (or page through) a whole history and write it.
     /// The rest wait their turn in order, so many logins at once don't spike memory and disk.
     heavy: Semaphore,
@@ -37,7 +51,7 @@ impl Drop for BusyGuard {
 
 impl Ingest {
     pub fn new(db: Db, lb: Lb) -> Arc<Self> {
-        Arc::new(Self { db, lb, busy: Mutex::default(), heavy: Semaphore::new(2) })
+        Arc::new(Self { db, lb, busy: Mutex::default(), recent: Mutex::default(), heavy: Semaphore::new(2) })
     }
 
     pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
@@ -70,6 +84,7 @@ impl Ingest {
     }
 
     async fn index(&self, user_id: i32) -> Result<Option<i32>> {
+        self.recent.lock().unwrap().remove(&user_id);
         let user = self.db.user(user_id).await?;
         if user.indexed || user.lb_token.is_none() {
             return Ok(None);
@@ -117,6 +132,7 @@ impl Ingest {
             added += self.append(&fresh, Prio::Command).await?;
             let after = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
             if before == after {
+                self.mark_recent(fresh.id);
                 let stored = self.db.user(user.id).await?;
                 return Ok((added, after - i64::from(stored.listens) != stored.count_offset()));
             }
@@ -124,38 +140,122 @@ impl Ingest {
         Ok((added, false))
     }
 
-    /// Fetches recent listens and returns how many were new.
-    /// `None`: the user isn't indexed or another job holds them; nothing was done.
-    pub async fn update(self: &Arc<Self>, user: &User, prio: Prio) -> Result<Option<usize>> {
+    async fn update(self: &Arc<Self>, user: &User, prio: Prio) -> Result<Refresh> {
         if !user.indexed {
-            return Ok(None);
+            return Ok(Refresh::Skipped);
         }
-        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(None) };
-        let Some(fresh) = self.db.indexed_account(user).await? else { return Ok(None) };
-        Ok(Some(self.append(&fresh, prio).await?))
+        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(Refresh::Skipped) };
+        if self.recent.lock().unwrap().get(&user.id).is_some_and(|at| at.elapsed() < REFRESH_TTL) {
+            return Ok(Refresh::Skipped);
+        }
+        let Some(fresh) = self.db.indexed_account(user).await? else { return Ok(Refresh::Skipped) };
+        let limit = match prio {
+            Prio::Command => COMMAND_FETCH_LIMIT,
+            Prio::Background => SCHEDULED_FETCH_LIMIT,
+        };
+        self.refresh_until(&fresh, prio, tokio::time::Instant::now() + limit).await
+    }
+
+    async fn refresh_until(&self, user: &User, prio: Prio, deadline: tokio::time::Instant) -> Result<Refresh> {
+        let mut last_failure = None;
+        let (entries, complete) = self.read_pages(
+            &user.lb_name, user.last_ts, prio, Some(deadline), &mut last_failure,
+        ).await;
+        let n = self.store_new(user.id, entries).await?;
+        match complete {
+            Ok(true) => {
+                self.mark_recent(user.id);
+                Ok(Refresh::Complete(n))
+            }
+            Ok(false) => Ok(Refresh::TimedOut { added: n, last_failure }),
+            Err(error) => Ok(Refresh::Failed { added: n, error }),
+        }
+    }
+
+    fn mark_recent(&self, user_id: i32) {
+        let mut recent = self.recent.lock().unwrap();
+        if recent.len() >= 4096 {
+            recent.retain(|_, at| at.elapsed() < REFRESH_TTL);
+            if recent.len() >= 4096 && !recent.contains_key(&user_id) {
+                return;
+            }
+        }
+        recent.insert(user_id, std::time::Instant::now());
     }
 
     async fn append(&self, user: &User, prio: Prio) -> Result<usize> {
         let entries = self.pages(&user.lb_name, user.last_ts, prio).await?;
+        self.store_new(user.id, entries).await
+    }
+
+    async fn store_new(&self, user_id: i32, entries: Vec<Entry>) -> Result<usize> {
         let n = entries.len();
-        self.db.store(user.id, entries, false).await?;
+        if n > 0 {
+            self.db.store(user_id, entries, false).await?;
+        }
         Ok(n)
     }
 
-    async fn pages(&self, lb_name: &str, after: i64, prio: Prio) -> Result<Vec<Entry>> {
-        let mut out = Vec::new();
-        let mut pager = Pager::new(after);
-        loop {
-            let page = self.lb.listens_after(lb_name, pager.cursor, prio).await?;
-            let (fresh, done) = pager.take(page);
-            if !fresh.is_empty() {
-                out.extend(self.db.intern(&fresh).await?);
+    /// Wait briefly for fresh counts and let an already-started refresh finish in the background.
+    pub async fn refresh_for_command(self: &Arc<Self>, user: &User) -> Result<()> {
+        let ingest = self.clone();
+        let user = user.clone();
+        let mut task = tokio::spawn(async move {
+            let result = match ingest.update(&user, Prio::Command).await {
+                Ok(Refresh::Failed { error, .. }) | Err(error) => Err(error),
+                Ok(_) => Ok(()),
+            };
+            if let Err(error) = &result {
+                tracing::warn!(user_id = user.id, ?error, "command refresh failed");
             }
-            if done {
-                break;
-            }
+            result
+        });
+        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+            Ok(result) => result?,
+            Err(_) => Ok(()),
         }
-        Ok(out)
+    }
+
+    async fn pages(&self, lb_name: &str, after: i64, prio: Prio) -> Result<Vec<Entry>> {
+        let (entries, complete) = self.read_pages(lb_name, after, prio, None, &mut None).await;
+        complete?;
+        Ok(entries)
+    }
+
+    async fn read_pages(
+        &self, lb_name: &str, after: i64, prio: Prio, deadline: Option<tokio::time::Instant>,
+        last_failure: &mut Option<RequestFailure>,
+    ) -> (Vec<Entry>, Result<bool>) {
+        let mut entries = Vec::new();
+        let mut safe_through = after;
+        let fetch = async {
+            let mut pager = Pager::new(after);
+            loop {
+                let page = self.lb.listens_after(lb_name, pager.cursor, prio, last_failure).await?;
+                let (fresh, done) = pager.take(page);
+                if !fresh.is_empty() {
+                    entries.extend(self.db.intern(&fresh).await?);
+                }
+                if done {
+                    return anyhow::Ok(());
+                }
+                // The cursor normally sits one second before the last timestamp. Do not commit
+                // that last second until the following page finishes it.
+                safe_through = pager.cursor;
+            }
+        };
+        let complete = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, fetch).await {
+                Ok(result) => result.map(|()| true),
+                Err(_) => Ok(false),
+            }
+        } else {
+            fetch.await.map(|()| true)
+        };
+        if !matches!(complete, Ok(true)) {
+            entries.retain(|entry| entry.ts <= safe_through);
+        }
+        (entries, complete)
     }
 
     /// Asks LB for an export and waits until it is ready; returns its id.
@@ -275,26 +375,66 @@ pub async fn refresh_loop(ingest: Arc<Ingest>) {
                 continue;
             }
         };
-        let (mut added, mut failures) = (0, 0);
-        for user in &users {
-            match ingest.update(user, Prio::Background).await {
-                Ok(n) => {
-                    added += n.unwrap_or(0);
+        let total = users.len();
+        let (completed, added) = ingest.refresh_users(users).await;
+        tracing::info!(users = total, completed, added, "refreshed listens");
+    }
+}
+
+impl Ingest {
+    async fn refresh_users(self: &Arc<Self>, users: Vec<User>) -> (usize, usize) {
+        let updates = stream::iter(users).map(|user: User| {
+            let ingest = self;
+            async move { (user.id, ingest.update(&user, Prio::Background).await) }
+        }).buffer_unordered(3);
+        finish_refreshes(updates).await
+    }
+}
+
+async fn finish_refreshes(updates: impl futures_util::Stream<Item = (i32, Result<Refresh>)>) -> (usize, usize) {
+    let (mut added, mut failures, mut completed) = (0, 0, 0);
+    tokio::pin!(updates);
+    while let Some((user_id, result)) = updates.next().await {
+        completed += 1;
+        let failed = match result {
+            Ok(Refresh::Complete(n)) => {
+                added += n;
+                failures = 0;
+                false
+            }
+            Ok(Refresh::TimedOut { added: n, last_failure: None }) => {
+                added += n;
+                if n > 0 {
                     failures = 0;
                 }
-                Err(e) => {
-                    tracing::warn!(user_id = user.id, error = ?e, "refresh failed");
-                    failures += 1;
-                    // Several users failing in a row means LB is down; each failure already waited through retries.
-                    if failures == 5 {
-                        tracing::warn!("refresh stopped after 5 failures in a row; trying again at the next slot");
-                        break;
-                    }
-                }
+                tracing::debug!(user_id, added = n, "refresh reached its fetch budget");
+                false
+            }
+            Ok(Refresh::TimedOut { added: n, last_failure: Some(failure) }) => {
+                added += n;
+                tracing::warn!(user_id, ?failure, added = n, "refresh reached its fetch budget while ListenBrainz was failing");
+                true
+            }
+            Ok(Refresh::Skipped) => false,
+            Ok(Refresh::Failed { added: n, error }) => {
+                added += n;
+                tracing::warn!(user_id, added = n, ?error, "refresh failed");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(user_id, error = ?e, "refresh failed");
+                true
+            }
+        };
+        if failed {
+            failures += 1;
+            if failures == 5 {
+                tracing::warn!("refresh stopped after 5 failures in a row; trying again at the next slot");
+                break;
             }
         }
-        tracing::info!(users = users.len(), added, "refreshed listens");
     }
+    (completed, added)
 }
 
 /// Seconds until the next 06:00 or 14:00 UTC (fmbot's update times).
@@ -401,7 +541,7 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         let mut total = 0;
         loop {
-            let page = lb.listens_after(&user, pager.cursor, crate::lb::Prio::Background).await.unwrap();
+            let page = lb.listens_after(&user, pager.cursor, crate::lb::Prio::Background, &mut None).await.unwrap();
             let (fresh, done) = pager.take(page);
             total += fresh.len();
             ids.extend(fresh.into_iter().map(|l| (l.listened_at as i64, l.recording_msid)));
@@ -429,6 +569,300 @@ mod tests {
         all.push(listen(900, 9999));
         let got = drain(&all, 0);
         assert!(got.iter().any(|l| l.listened_at as i64 == 900), "listens after the crowded second must still arrive");
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_can_finish_other_accounts_while_one_response_waits() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let one = db.upsert_user(354, "scheduled-one", "token").await?;
+        let two = db.upsert_user(355, "scheduled-two", "token").await?;
+        db.finish_index(one, Some(0)).await?;
+        db.finish_index(two, Some(0)).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            const EMPTY: &str = r#"{"payload":{"listens":[]}}"#;
+            let response = |body: &str| format!(
+                "HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 25\r\nx-ratelimit-reset-in: 10\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len(),
+            );
+            let (mut warm, _) = listener.accept().await?;
+            let mut buffer = [0; 1024];
+            assert!(warm.read(&mut buffer).await? > 0);
+            warm.write_all(response(r#"{"payload":{"count":0}}"#).as_bytes()).await?;
+            let (mut first, _) = listener.accept().await?;
+            assert!(first.read(&mut buffer).await? > 0);
+            let (mut second, _) = listener.accept().await?;
+            assert!(second.read(&mut buffer).await? > 0);
+            let empty = response(EMPTY);
+            second.write_all(empty.as_bytes()).await?;
+            first.write_all(empty.as_bytes()).await?;
+            anyhow::Ok(())
+        });
+        lb.listen_count("warm", crate::lb::Prio::Command).await?;
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let users = vec![db.user(one).await?, db.user(two).await?];
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), ingest.refresh_users(users)).await?;
+        assert_eq!(result, (2, 0));
+        server.await??;
+        db.delete_user(one).await?;
+        db.delete_user(two).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_accounts_do_not_trip_the_whole_refresh_cutoff() {
+        use super::{Refresh, finish_refreshes};
+        let slow = (1..=5).map(|id| {
+            (id, Ok(Refresh::TimedOut { added: if id == 1 { 2 } else { 0 }, last_failure: None }))
+        });
+        let updates = futures_util::stream::iter(slow.chain([(6, Ok(Refresh::Complete(3)))]));
+        assert_eq!(finish_refreshes(updates).await, (6, 5));
+
+        let failed = (1..=5).map(|id| (id, Err(anyhow::anyhow!("fetch failed"))));
+        let updates = futures_util::stream::iter(failed.chain([(6, Ok(Refresh::Complete(3)))]));
+        assert_eq!(finish_refreshes(updates).await, (5, 0));
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_stops_on_persistent_http_503() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let (addr, server) = crate::lb::tests::fake_lb(&[(503, 25, r#"{"error":"unavailable"}"#); 30]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
+        let result = outage_refresh(&url, lb, 370).await;
+        server.abort();
+        assert_eq!(result?, (5, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_stops_on_cold_connection_refusals() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        drop(listener);
+        assert_eq!(outage_refresh(&url, lb, 377).await?, (5, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_stops_on_cold_connections_closing_without_headers() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 1024]).await;
+            }
+        });
+        let result = outage_refresh(&url, lb, 389).await;
+        server.abort();
+        assert_eq!(result?, (5, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_stops_when_connections_close_without_a_response() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let mut request = [0; 1024];
+            let (mut socket, _) = listener.accept().await?;
+            assert!(socket.read(&mut request).await? > 0);
+            let body = r#"{"payload":{"count":0}}"#;
+            let headers = format!("HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 25\r\nX-RateLimit-Reset-In: 60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            socket.write_all(headers.as_bytes()).await?;
+            socket.write_all(body.as_bytes()).await?;
+            drop(socket);
+            for _ in 0..25 {
+                let (mut socket, _) = listener.accept().await?;
+                assert!(socket.read(&mut request).await? > 0);
+            }
+            anyhow::Ok(())
+        });
+        assert_eq!(lb.listen_count("quota", super::Prio::Command).await?, 0);
+        let result = outage_refresh(&url, lb, 383).await;
+        server.abort();
+        assert_eq!(result?, (5, 0));
+        Ok(())
+    }
+
+    async fn outage_refresh(url: &str, lb: super::Lb, first_discord: i64) -> anyhow::Result<(usize, usize)> {
+        let db = crate::db::connect(url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let mut users = Vec::new();
+        for discord in first_discord..first_discord + 6 {
+            let id = db.upsert_user(discord, &format!("outage-refresh-{discord}"), "token").await?;
+            db.finish_index(id, Some(0)).await?;
+            users.push(db.user(id).await?);
+        }
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let result = ingest.refresh_users(users.clone()).await;
+        for user in users {
+            db.delete_user(user.id).await?;
+        }
+        Ok(result)
+    }
+
+    #[tokio::test]
+    async fn a_later_page_error_keeps_complete_seconds_and_reports_the_error() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(395, "failed-page-checkpoint", "token").await?;
+        db.finish_index(id, Some(0)).await?;
+        let listens: Vec<_> = (100..1100).map(|ts| serde_json::json!({
+            "listened_at": ts, "track_metadata": {"artist_name": "Checkpoint", "track_name": "Song"}
+        })).collect();
+        let page = serde_json::json!({"payload":{"listens":listens}}).to_string().leak();
+        let responses = Box::leak(Box::new([
+            (200, 20, &*page),
+            (404, 20, r#"{"error":"unavailable"}"#),
+            (200, 20, r#"{"payload":{"listens":[{"listened_at":1099,"track_metadata":{"artist_name":"Checkpoint","track_name":"Song"}}]}}"#),
+        ]));
+        let (addr, server) = crate::lb::tests::fake_lb(responses).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let result = ingest.update(&db.user(id).await?, super::Prio::Background).await;
+        assert!(matches!(&result, Ok(super::Refresh::Failed { added: 999, error }) if error.to_string().contains("404")));
+        let failures = (1..=4).map(|id| (id, Err(anyhow::anyhow!("fetch failed"))));
+        let updates = futures_util::stream::iter(
+            failures.chain([(id, result), (6, Ok(super::Refresh::Complete(10)))]),
+        );
+        assert_eq!(super::finish_refreshes(updates).await, (5, 999));
+        let user = db.user(id).await?;
+        assert_eq!((user.last_ts, user.listens), (1098, 999));
+        assert!(matches!(ingest.update(&user, super::Prio::Background).await?, super::Refresh::Complete(1)));
+        let requests = server.await?;
+        assert!(requests[2].1.contains("min_ts=1098"));
+        assert_eq!(db.user(id).await?.listens, 1000);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timed_out_refresh_saves_complete_seconds_and_resumes() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(367, "refresh-checkpoint", "token").await?;
+        db.finish_index(id, Some(0)).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let response = |times: Vec<i64>| {
+                let listens: Vec<_> = times.into_iter().map(|ts| serde_json::json!({
+                    "listened_at": ts, "track_metadata": {"artist_name": "Checkpoint", "track_name": "Song"}
+                })).collect();
+                let body = serde_json::json!({"payload":{"listens":listens}}).to_string();
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{body}", body.len())
+            };
+            let mut request = [0; 1024];
+            let (mut unavailable, _) = listener.accept().await?;
+            assert!(unavailable.read(&mut request).await? > 0);
+            unavailable.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n").await?;
+            drop(unavailable);
+            let (mut first, _) = listener.accept().await?;
+            first.read(&mut request).await?;
+            first.write_all(response((100..1100).collect()).as_bytes()).await?;
+            drop(first);
+            let (mut second, _) = listener.accept().await?;
+            let n = second.read(&mut request).await?;
+            assert!(std::str::from_utf8(&request[..n])?.contains("min_ts=1098"));
+            assert_eq!(second.read(&mut request).await?, 0);
+            let (mut third, _) = listener.accept().await?;
+            let n = third.read(&mut request).await?;
+            assert!(std::str::from_utf8(&request[..n])?.contains("min_ts=1098"));
+            third.write_all(response(vec![1099, 1099, 1100]).as_bytes()).await?;
+            anyhow::Ok(())
+        });
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let user = db.user(id).await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        assert!(matches!(
+            ingest.refresh_until(&user, super::Prio::Background, deadline).await?,
+            super::Refresh::TimedOut { added: 999, last_failure: None },
+        ));
+        let user = db.user(id).await?;
+        assert_eq!((user.last_ts, user.listens), (1098, 999));
+        assert!(matches!(ingest.update(&user, super::Prio::Background).await?, super::Refresh::Complete(3)));
+        let user = db.user(id).await?;
+        assert_eq!((user.last_ts, user.listens), (1100, 1002));
+        server.await??;
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_refreshes_release_the_account_after_a_slow_fetch() -> anyhow::Result<()> {
+        let (command, scheduled) = tokio::join!(
+            slow_refresh_releases_account(365, super::Prio::Command),
+            slow_refresh_releases_account(366, super::Prio::Background),
+        );
+        command?;
+        scheduled
+    }
+
+    async fn slow_refresh_releases_account(discord: i64, prio: super::Prio) -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await? > 0);
+            // Keep the response open until the client drops its fetch.
+            assert_eq!(socket.read(&mut request).await?, 0);
+            anyhow::Ok(())
+        });
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(discord, &format!("slow-refresh-{discord}"), "token").await?;
+        db.finish_index(id, Some(0)).await?;
+        let user = db.user(id).await?;
+        let ingest = super::Ingest::new(db.clone(), lb);
+        if prio == super::Prio::Command {
+            ingest.refresh_for_command(&user).await?;
+            assert!(ingest.is_busy(user.discord_hash), "command returns before the fetch deadline");
+        } else {
+            let result = tokio::time::timeout(
+                super::SCHEDULED_FETCH_LIMIT + std::time::Duration::from_secs(2), ingest.update(&user, prio),
+            ).await?;
+            assert!(matches!(result?, super::Refresh::TimedOut { added: 0, last_failure: None }));
+        }
+        tokio::time::timeout(super::COMMAND_FETCH_LIMIT, server).await???;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while ingest.is_busy(user.discord_hash) {
+                tokio::task::yield_now().await;
+            }
+        }).await?;
+        let _guard = ingest.claim(user.discord_hash).expect("account deletion can acquire the lock");
+        db.delete_user(id).await?;
+        assert!(db.user_by_discord(discord).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_refresh_reuses_recent_data_but_explicit_sync_checks_counts() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        const ZERO: &str = r#"{"payload":{"count":0}}"#;
+        const EMPTY: &str = r#"{"payload":{"listens":[]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, EMPTY), (200, 19, ZERO), (200, 18, EMPTY), (200, 17, ZERO)]).await;
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(353, "recent-refresh", "token").await?;
+        db.finish_index(id, Some(0)).await?;
+        let user = db.user(id).await?;
+        let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        assert!(matches!(ingest.update(&user, crate::lb::Prio::Command).await?, super::Refresh::Complete(0)));
+        assert!(matches!(ingest.update(&user, crate::lb::Prio::Command).await?, super::Refresh::Skipped));
+        assert_eq!(ingest.sync(&user).await?, (0, false));
+        assert_eq!(server.await?.len(), 4);
+        db.delete_user(id).await?;
+        Ok(())
     }
 
     #[tokio::test]

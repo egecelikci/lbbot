@@ -18,10 +18,16 @@ const LOOKUPS: usize = 200;
 /// Tracks whose facts are fetched per command: LB takes 1000 per request.
 const FACTS: usize = 5000;
 
+#[derive(Clone, Copy)]
+pub(crate) enum TrackField {
+    Id,
+    RecordingDetails,
+}
+
 impl Bot {
     /// Facts of `tracks`, most important first. Looks up at most `LOOKUPS` tracks without an id by name and
     /// fetches facts for at most `FACTS` tracks; the rest stay unknown until a later command.
-    pub(crate) async fn track_facts(&self, tracks: &[i32]) -> Result<HashMap<i32, TrackFacts>> {
+    pub(crate) async fn track_facts(&self, tracks: &[i32], field: TrackField) -> Result<HashMap<i32, TrackFacts>> {
         let (db, lb) = (self.db(), &self.ingest.lb);
         let facts = db.track_facts(tracks).await?;
         let unknown: Vec<i32> =
@@ -39,6 +45,9 @@ impl Bot {
             }
         }
         let facts = if unknown.is_empty() { facts } else { db.track_facts(tracks).await? };
+        if matches!(field, TrackField::Id) {
+            return Ok(facts);
+        }
         let todo: Vec<(i32, &str)> = tracks
             .iter()
             .filter_map(|t| facts.get(t).filter(|f| f.released.is_none()).and_then(|f| Some((*t, f.mbid.as_deref()?))))
@@ -204,6 +213,7 @@ pub(crate) mod tests {
             owner: None,
             suggest_cache: Default::default(),
             members: Default::default(),
+            chart_cache: Default::default(),
             chart_slots: tokio::sync::Semaphore::new(2),
             roster_gate: Default::default(),
         }
@@ -245,7 +255,10 @@ pub(crate) mod tests {
         let listen = |track: &str| Listen {
             listened_at: 1.0,
             recording_msid: None,
-            track_metadata: TrackMetadata { artist_name: artist.clone(), track_name: track.into(), ..Default::default() },
+            track_metadata: TrackMetadata {
+                artist_name: artist.clone(), track_name: track.into(), length_ms: (track == "Found").then_some(120_000),
+                ..Default::default()
+            },
         };
         let entries = db.intern(&[listen("Found"), listen("Missing"), listen("Unknown to LB")]).await?;
         let (found, missing, new) = (entries[0].track, entries[1].track, entries[2].track);
@@ -264,7 +277,10 @@ pub(crate) mod tests {
         let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
         let bot = bot(db, lb);
 
-        let mut facts = bot.track_facts(&[found, missing, new]).await?;
+        let ids = bot.track_facts(&[found, missing, new], TrackField::Id).await?;
+        assert_eq!(ids[&found].length_ms, Some(120_000));
+        assert_eq!(ids[&found].released, None);
+        let mut facts = bot.track_facts(&[found, missing, new], TrackField::RecordingDetails).await?;
         assert_eq!(facts[&found], TrackFacts { mbid: Some(rec.into()), length_ms: Some(238_000), released: Some(19_940_822) });
         assert_eq!(facts[&missing], TrackFacts { mbid: None, length_ms: Some(0), released: Some(0) }, "marked as looked up");
         assert_eq!(facts.remove(&new), Some(TrackFacts { mbid: Some(new_rec.into()), length_ms: None, released: None }), "left to ask again");
@@ -272,7 +288,7 @@ pub(crate) mod tests {
         assert_eq!(bot.artist_mbids(&[artist_id]).await?[&artist_id], artist_mbid, "stored by the track lookup");
         assert_eq!(bot.popularity("recording", &[rec]).await?[rec], (10, 1000));
         // A fourth request would find the fake server gone and fail.
-        assert_eq!(bot.track_facts(&[found, missing]).await?, facts);
+        assert_eq!(bot.track_facts(&[found, missing], TrackField::RecordingDetails).await?, facts);
         assert_eq!(bot.popularity("recording", &[rec]).await?[rec], (10, 1000));
         assert_eq!(server.await?.len(), 3);
 
