@@ -2,10 +2,10 @@
 //! First index: the user's export ZIP (a few requests), paging as a fallback. After that: incremental with `min_ts`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -21,15 +21,15 @@ use crate::{
 pub struct Ingest {
     pub db: Db,
     pub lb: Lb,
-    busy: Mutex<HashSet<i32>>,
+    busy: Mutex<HashSet<i64>>,
     /// Full indexes processed at the same time: download and parse (or page through) a whole history and write it.
     /// The rest wait their turn in order, so many logins at once don't spike memory and disk.
     heavy: Semaphore,
 }
 
 /// Removes the user from the busy set when the work ends.
-struct BusyGuard<'a>(&'a Ingest, i32);
-impl Drop for BusyGuard<'_> {
+pub(crate) struct BusyGuard(Arc<Ingest>, i64);
+impl Drop for BusyGuard {
     fn drop(&mut self) {
         self.0.busy.lock().unwrap().remove(&self.1);
     }
@@ -40,36 +40,40 @@ impl Ingest {
         Arc::new(Self { db, lb, busy: Mutex::default(), heavy: Semaphore::new(2) })
     }
 
-    fn claim(&self, user_id: i32) -> Option<BusyGuard<'_>> {
-        self.busy.lock().unwrap().insert(user_id).then(|| BusyGuard(self, user_id))
+    pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
+        self.busy.lock().unwrap().insert(discord_hash).then(|| BusyGuard(self.clone(), discord_hash))
     }
 
-    pub fn is_busy(&self, user_id: i32) -> bool {
-        self.busy.lock().unwrap().contains(&user_id)
+    pub fn is_busy(&self, discord_hash: i64) -> bool {
+        self.busy.lock().unwrap().contains(&discord_hash)
     }
 
     /// Indexes the whole history from scratch. Runs in the background.
     pub fn spawn_index(self: &Arc<Self>, user_id: i32) {
         let this = self.clone();
         tokio::spawn(async move {
-            let _ = this.index_now(user_id).await;
+            if let Ok(user) = this.db.user(user_id).await
+                && let Some(guard) = this.claim(user.discord_hash)
+            {
+                let _ = this.index_now(user_id, guard).await;
+            }
         });
     }
 
-    /// Runs a full index and returns how many listens are stored; `None` if another job holds the user.
-    pub async fn index_now(&self, user_id: i32) -> Result<Option<i32>> {
-        let Some(_guard) = self.claim(user_id) else { return Ok(None) };
+    /// Hold the same claim from account changes through the import.
+    pub(crate) async fn index_now(&self, user_id: i32, _guard: BusyGuard) -> Result<Option<i32>> {
         let result = self.index(user_id).await;
         if let Err(e) = &result {
             tracing::error!(user_id, error = ?e, "index failed");
         }
-        result.map(Some)
+        result
     }
 
-    async fn index(&self, user_id: i32) -> Result<i32> {
-        // Marked after the claim is taken: if it is cut off, it starts again at boot and on `,update`.
-        self.db.mark_unindexed(user_id).await?;
+    async fn index(&self, user_id: i32) -> Result<Option<i32>> {
         let user = self.db.user(user_id).await?;
+        if user.indexed || user.lb_token.is_none() {
+            return Ok(None);
+        }
         // Every full index starts from /login, which stores the token until this index finishes.
         let token = self.db.token(&user)?.context("no token stored; the user has to /login again")?;
         // Waiting for LB to build the export holds no slot; everything after it does.
@@ -84,46 +88,58 @@ impl Ingest {
         };
         tracing::info!(user_id, listens = entries.len(), "indexed");
         self.db.store(user_id, entries, true).await?;
-        // Listens that arrived after the export. The count is read first, so a listen arriving in between doesn't widen the gap.
-        let user = self.db.user(user_id).await?;
-        let lb_count = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-        let rest = self.pages(&user.lb_name, user.last_ts, Prio::Background).await?;
-        self.db.store(user_id, rest, false).await?;
-        self.db.finish_index(user_id, lb_count).await?;
-        Ok(self.db.user(user_id).await?.listens)
+        // Only set the baseline when the total was stable around catch-up.
+        let mut stable_count = None;
+        for _ in 0..2 {
+            let user = self.db.user(user_id).await?;
+            let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+            let rest = self.pages(&user.lb_name, user.last_ts, Prio::Background).await?;
+            self.db.store(user_id, rest, false).await?;
+            let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+            if before == after {
+                stable_count = Some(after);
+                break;
+            }
+        }
+        self.db.finish_index(user_id, stable_count).await?;
+        Ok(Some(self.db.user(user_id).await?.listens))
     }
 
     /// `update` plus a comparison with LB's total count. After a backdated import or a deletion the counts
     /// differ: `true` then means the stored history is out of date. Nothing is refetched automatically,
     /// because a full download needs the user's token again (`/login`) and paging all of it is wasteful.
-    pub async fn sync(&self, user: &User) -> Result<(usize, bool)> {
+    pub async fn sync(self: &Arc<Self>, user: &User) -> Result<(usize, bool)> {
+        let Some(_guard) = self.claim(user.discord_hash) else { return Ok((0, false)) };
         let mut added = 0;
-        // Two tries: if a new listen arrives between counting and fetching, the second round covers it.
         for _ in 0..2 {
-            let lb_count = self.lb.listen_count(&user.lb_name, Prio::Command).await?;
-            let fresh = self.db.user(user.id).await?;
-            let Some(n) = self.update(&fresh, Prio::Command).await? else { return Ok((added, false)) };
-            added += n;
-            let now = self.db.user(user.id).await?;
-            if lb_count - now.listens as i64 == now.count_offset as i64 {
-                return Ok((added, false));
+            let Some(fresh) = self.db.indexed_account(user).await? else { return Ok((added, false)) };
+            let before = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
+            added += self.append(&fresh, Prio::Command).await?;
+            let after = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
+            if before == after {
+                let stored = self.db.user(user.id).await?;
+                return Ok((added, after - i64::from(stored.listens) != stored.count_offset()));
             }
-            tracing::info!(user_id = user.id, lb_count, stored = now.listens, "count drift");
         }
-        Ok((added, true))
+        Ok((added, false))
     }
 
     /// Fetches recent listens and returns how many were new.
     /// `None`: the user isn't indexed or another job holds them; nothing was done.
-    pub async fn update(&self, user: &User, prio: Prio) -> Result<Option<usize>> {
+    pub async fn update(self: &Arc<Self>, user: &User, prio: Prio) -> Result<Option<usize>> {
         if !user.indexed {
             return Ok(None);
         }
-        let Some(_guard) = self.claim(user.id) else { return Ok(None) };
+        let Some(_guard) = self.claim(user.discord_hash) else { return Ok(None) };
+        let Some(fresh) = self.db.indexed_account(user).await? else { return Ok(None) };
+        Ok(Some(self.append(&fresh, prio).await?))
+    }
+
+    async fn append(&self, user: &User, prio: Prio) -> Result<usize> {
         let entries = self.pages(&user.lb_name, user.last_ts, prio).await?;
         let n = entries.len();
         self.db.store(user.id, entries, false).await?;
-        Ok(Some(n))
+        Ok(n)
     }
 
     async fn pages(&self, lb_name: &str, after: i64, prio: Prio) -> Result<Vec<Entry>> {
@@ -162,9 +178,10 @@ impl Ingest {
     }
 
     async fn export_entries(&self, token: &str, id: i64) -> Result<Vec<Entry>> {
-        let path = std::env::temp_dir().join(format!("lbbot-export-{id}.zip"));
-        let _cleanup = RemoveOnDrop(path.clone());
-        self.lb.download_export(token, id, &path).await?;
+        let (archive, mut file) = RemoveOnDrop::create().await?;
+        self.lb.download_export(token, id, &mut file).await?;
+        drop(file);
+        let path = archive.0.clone();
 
         // Read the ZIP on a blocking thread and send batches of 5000; memory stays bounded.
         let (tx, mut rx) = mpsc::channel::<Vec<Listen>>(2);
@@ -179,43 +196,69 @@ impl Ingest {
 }
 
 /// Cursor for paging. Imports often have many listens in the same second, so the next page starts again
-/// at that second (one less, since `min_ts` is exclusive) and listens already taken are dropped by msid.
+/// at that second (one less, since `min_ts` is exclusive) and overlapping listens are dropped by identity and occurrence count.
 struct Pager {
     cursor: i64,
     edge_ts: i64,
-    edge: HashSet<String>,
+    edge: HashMap<ListenKey, usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ListenKey {
+    Recording(String),
+    Names(String, String, Option<String>),
+}
+
+impl From<&Listen> for ListenKey {
+    fn from(listen: &Listen) -> Self {
+        match &listen.recording_msid {
+            Some(id) => Self::Recording(id.clone()),
+            None => {
+                let m = &listen.track_metadata;
+                Self::Names(m.artist_name.clone(), m.track_name.clone(), m.release_name.clone())
+            }
+        }
+    }
 }
 
 impl Pager {
     fn new(after: i64) -> Self {
-        Self { cursor: after, edge_ts: i64::MIN, edge: HashSet::new() }
+        Self { cursor: after, edge_ts: i64::MIN, edge: HashMap::new() }
     }
 
     /// Returns the page's new listens and whether there are no more pages.
     fn take(&mut self, page: Vec<Listen>) -> (Vec<Listen>, bool) {
         let full = page.len() >= PAGE;
-        let fresh: Vec<Listen> = page
-            .into_iter()
-            .filter(|l| {
-                !(l.listened_at as i64 == self.edge_ts && l.recording_msid.as_ref().is_some_and(|m| self.edge.contains(m)))
-            })
-            .collect();
-        let Some(newest) = fresh.iter().map(|l| l.listened_at as i64).max() else {
-            // shortcut: with 1000+ listens in one second the page keeps returning the same listens; the rest of that second is skipped.
-            if full && self.cursor < self.edge_ts {
-                self.cursor = self.edge_ts;
-                return (fresh, false);
-            }
-            return (fresh, true);
+        let Some(newest) = page.iter().map(|l| l.listened_at as i64).max() else {
+            return (page, true);
         };
-        if newest != self.edge_ts {
-            self.edge_ts = newest;
-            self.edge.clear();
+        let mut overlaps = std::mem::take(&mut self.edge);
+        let mut fresh = Vec::with_capacity(page.len());
+        for listen in page {
+            let ts = listen.listened_at as i64;
+            let key = (ts == newest || ts == self.edge_ts).then(|| ListenKey::from(&listen));
+            if ts == newest {
+                *self.edge.entry(key.as_ref().unwrap().clone()).or_default() += 1;
+            }
+            if ts == self.edge_ts
+                && let Some(count) = key.as_ref().and_then(|key| overlaps.get_mut(key))
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            fresh.push(listen);
         }
-        let at_edge = fresh.iter().filter(|l| l.listened_at as i64 == newest);
-        self.edge.extend(at_edge.filter_map(|l| l.recording_msid.clone()));
+        self.edge_ts = newest;
+        if fresh.is_empty() && full && self.cursor < newest {
+            // shortcut: paging cannot reach past a full page at a single timestamp.
+            tracing::warn!(timestamp = newest, "listen page filled by one timestamp; advancing past it");
+            self.cursor = newest;
+            return (fresh, false);
+        }
         self.cursor = newest - 1;
-        (fresh, !full)
+        let done = !full || fresh.is_empty();
+        (fresh, done)
     }
 }
 
@@ -289,6 +332,17 @@ fn read_export(path: &std::path::Path, tx: mpsc::Sender<Vec<Listen>>) -> Result<
 }
 
 struct RemoveOnDrop(PathBuf);
+impl RemoveOnDrop {
+    async fn create() -> Result<(Self, tokio::fs::File)> {
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let seq = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("lbbot-export-{}-{stamp}-{seq}.zip", std::process::id()));
+        let file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).await?;
+        Ok((Self(path), file))
+    }
+}
+
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -375,6 +429,59 @@ mod tests {
         all.push(listen(900, 9999));
         let got = drain(&all, 0);
         assert!(got.iter().any(|l| l.listened_at as i64 == 900), "listens after the crowded second must still arrive");
+    }
+
+    #[tokio::test]
+    async fn index_leaves_no_offset_when_a_new_listen_arrives_during_catch_up() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        const ONE: &str = r#"{"payload":{"count":1}}"#;
+        const TWO: &str = r#"{"payload":{"count":2}}"#;
+        const FIRST: &str = r#"{"payload":{"listens":[{"listened_at":100,"track_metadata":{"artist_name":"Catch-up","track_name":"First"}}]}}"#;
+        const NEXT: &str = r#"{"payload":{"listens":[{"listened_at":200,"track_metadata":{"artist_name":"Catch-up","track_name":"Next"}}]}}"#;
+        const EMPTY: &str = r#"{"payload":{"listens":[]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[
+            (404, 20, "{}"), (200, 19, FIRST),
+            (200, 18, ONE), (200, 17, NEXT), (200, 16, TWO),
+            (200, 15, TWO), (200, 14, EMPTY), (200, 13, TWO),
+        ]).await;
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(102, "catchup", "token").await?;
+        let hash = db.user(id).await?.discord_hash;
+        let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let guard = ingest.claim(hash).unwrap();
+        assert!(ingest.claim(hash).is_none());
+        assert_eq!(ingest.index_now(id, guard).await?, Some(2));
+        let user = db.user(id).await?;
+        assert_eq!(user.count_offset(), 0);
+        assert!(user.indexed && user.lb_token.is_none());
+        assert!(ingest.claim(hash).is_some());
+        assert_eq!(server.await?.len(), 8);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn pager_advances_past_repeated_rows_without_ids() {
+        let mut repeated = listen(500, 1);
+        repeated.recording_msid = None;
+        let mut all = vec![repeated; PAGE + 2];
+        all.push(listen(900, 2));
+        let got = drain(&all, 0);
+        assert_eq!(got.len(), PAGE + 1);
+        assert_eq!(got.last().unwrap().listened_at as i64, 900);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_downloads_have_separate_files_and_cleanup() -> anyhow::Result<()> {
+        let (first, second) = tokio::join!(super::RemoveOnDrop::create(), super::RemoveOnDrop::create());
+        let (first, _) = first?;
+        let (second, _) = second?;
+        assert_ne!(first.0, second.0);
+        let path = first.0.clone();
+        drop(first);
+        assert!(!path.exists());
+        assert!(second.0.exists());
+        Ok(())
     }
 
     #[test]

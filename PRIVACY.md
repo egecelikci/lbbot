@@ -23,7 +23,7 @@ After login, the bot downloads your ListenBrainz history and keeps:
 
 Artist, album and track names go into shared tables that all users point to. Those tables hold names and facts about the music (MusicBrainz ids, track lengths, release dates), with nothing that ties them to a person.
 
-For each server where the bot sees you, the bot stores a keyed hash of the server ID, a link to your account, and your display name in that server. It only does this for users who have logged in. Other members of the server are never stored. For servers, it stores the custom prefix if one was set, also under the hashed server ID.
+For each server where the bot sees you, the bot stores a keyed hash of the server ID, a link to your account, and your display name in that server. Only members who have logged in are saved in PostgreSQL. During a member refresh, the bot temporarily holds the incoming list in memory until it can replace the saved list. For servers, it stores the custom prefix if one was set, also under the hashed server ID.
 
 The bot doesn't store messages. It reads a message only to check whether it starts with the prefix and a command name.
 
@@ -61,7 +61,7 @@ Downloaded export files are readable only by the bot's own system account and ar
 
 ## Deleting your data
 
-Run `/remove confirm:True` (or `,remove confirm`). The bot deletes your account, your token if it still has it, your listening history, your play counts and your server memberships right away. It refuses while your history is still downloading, because the download would write the data back. Wait for it to finish and try again.
+Run `/remove confirm:True` (or `,remove confirm`). The bot deletes your account, your token if it still has it, your listening history, your play counts and your server memberships right away. If your account is being linked or its history is being updated, the bot asks you to retry after that operation finishes.
 
 Logging in with a different ListenBrainz account deletes the history and the `,obscurity` score of the previous account.
 

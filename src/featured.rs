@@ -88,7 +88,7 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
         let albums = ingest.lb.featured_albums(&user, range).await?;
         let fresh = |a: &&crate::lb::FeaturedAlbum| !state.recent.contains(&a.release_group) && !blocked.contains(&a.release_group);
         let Some(album) = albums.iter().find(fresh) else { continue };
-        let data = ingest.lb.image_data_uri(&album.cover).await?;
+        let data = ingest.lb.image_data_uri(&album.cover, 8 << 20).await?;
         http.update_current_user().avatar(Some(&data)).await?;
         tracing::info!(%user, mode = mode_name, album = %album.label, release_group = %album.release_group, "featured avatar changed");
         if state.recent.len() == RECENT {

@@ -27,10 +27,16 @@ pub struct User {
     pub lb_token: Option<Vec<u8>>,
     pub last_ts: i64,
     pub listens: i32,
-    pub count_offset: i32,
+    count_offset: i32,
     pub indexed: bool,
     /// IANA time zone name; `None` = UTC.
     pub tz: Option<String>,
+}
+
+impl User {
+    pub fn count_offset(&self) -> i64 {
+        i64::from(self.count_offset.max(0))
+    }
 }
 
 /// What the stats commands know about a track (see migration 0005).
@@ -122,6 +128,11 @@ impl Db {
         Ok(sqlx::query_as("SELECT * FROM users WHERE id = $1").bind(id).fetch_one(&self.0).await?)
     }
 
+    pub async fn indexed_account(&self, user: &User) -> Result<Option<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE id = $1 AND lb_name = $2 AND indexed")
+            .bind(user.id).bind(&user.lb_name).fetch_optional(&self.0).await?)
+    }
+
     pub async fn unindexed_users(&self) -> Result<Vec<i32>> {
         Ok(sqlx::query_scalar("SELECT id FROM users WHERE NOT indexed AND lb_token IS NOT NULL").fetch_all(&self.0).await?)
     }
@@ -130,25 +141,33 @@ impl Db {
     pub async fn upsert_user(&self, discord_id: i64, lb_name: &str, token: &str) -> Result<i32> {
         let hash = self.1.id(discord_id);
         let token = self.1.encrypt(token, hash);
-        if let Some(old) = self.user_by_discord(discord_id).await? {
-            let mut tx = self.0.begin().await?;
-            if !old.lb_name.eq_ignore_ascii_case(lb_name) {
-                clear_listening_data(&mut tx, old.id).await?;
-                sqlx::query("UPDATE users SET last_ts = 0, indexed = false WHERE id = $1").bind(old.id).execute(&mut *tx).await?;
+        let mut tx = self.0.begin().await?;
+        let inserted: Option<i32> = sqlx::query_scalar(
+            "INSERT INTO users (discord_hash, lb_name, lb_token) VALUES ($1, $2, $3)
+             ON CONFLICT (discord_hash) DO NOTHING RETURNING id",
+        )
+        .bind(hash).bind(lb_name).bind(&token).fetch_optional(&mut *tx).await?;
+        let id = match inserted {
+            Some(id) => id,
+            None => {
+                let old: User = sqlx::query_as("SELECT * FROM users WHERE discord_hash = $1 FOR UPDATE")
+                    .bind(hash).fetch_one(&mut *tx).await?;
+                if !old.lb_name.eq_ignore_ascii_case(lb_name) {
+                    clear_listening_data(&mut tx, old.id).await?;
+                }
+                sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3, indexed = false WHERE id = $1")
+                    .bind(old.id).bind(lb_name).bind(&token).execute(&mut *tx).await?;
+                old.id
             }
-            sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3 WHERE id = $1")
-                .bind(old.id).bind(lb_name).bind(&token).execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Ok(old.id);
-        }
-        Ok(sqlx::query_scalar("INSERT INTO users (discord_hash, lb_name, lb_token) VALUES ($1, $2, $3) RETURNING id")
-            .bind(hash).bind(lb_name).bind(&token).fetch_one(&self.0).await?)
+        };
+        tx.commit().await?;
+        Ok(id)
     }
 
     pub async fn delete_user(&self, id: i32) -> Result<()> {
         let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(id).fetch_one(&mut *tx).await?;
         clear_listening_data(&mut tx, id).await?;
-        sqlx::query("DELETE FROM guild_members WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -372,6 +391,7 @@ impl Db {
     pub async fn store(&self, user_id: i32, mut entries: Vec<Entry>, replace: bool) -> Result<()> {
         entries.sort_unstable_by_key(|e| e.ts);
         let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(user_id).fetch_one(&mut *tx).await?;
         if replace {
             clear_listening_data(&mut tx, user_id).await?;
         }
@@ -428,16 +448,10 @@ impl Db {
     }
 
     /// `count_offset`: the lasting difference between LB's count and what we store.
-    pub async fn finish_index(&self, user_id: i32, lb_count: i64) -> Result<()> {
+    pub async fn finish_index(&self, user_id: i32, lb_count: Option<i64>) -> Result<()> {
         // The token was only needed for the export; the bot keeps no user credentials after this.
-        sqlx::query("UPDATE users SET indexed = true, count_offset = $2 - listens, lb_token = NULL WHERE id = $1")
-            .bind(user_id).bind(lb_count as i32).execute(&self.0).await?;
-        Ok(())
-    }
-
-    /// So that an index cut off by a restart is queued again.
-    pub async fn mark_unindexed(&self, user_id: i32) -> Result<()> {
-        sqlx::query("UPDATE users SET indexed = false WHERE id = $1").bind(user_id).execute(&self.0).await?;
+        sqlx::query("UPDATE users SET indexed = true, count_offset = greatest(0, $2 - listens), lb_token = NULL WHERE id = $1")
+            .bind(user_id).bind(lb_count.map(i32::try_from).transpose()?).execute(&self.0).await?;
         Ok(())
     }
 
@@ -483,22 +497,29 @@ impl Db {
         Ok(sqlx::query_as(AssertSqlSafe(sql)).bind(id).bind(guild.map(|g| self.1.id(g))).fetch_all(&self.0).await?)
     }
 
-    pub async fn plays(&self, kind: Kind, id: i32, user_id: i32) -> Result<i32> {
+    pub async fn plays(&self, kind: Kind, id: i32, user_id: i32, global: bool) -> Result<i32> {
         let (table, col) = counter_table(kind);
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!("SELECT plays FROM {table} WHERE {col} = $1 AND user_id = $2")))
-            .bind(id).bind(user_id).fetch_optional(&self.0).await?.unwrap_or(0))
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!("SELECT c.plays FROM {table} c JOIN users u ON u.id = c.user_id WHERE c.{col} = $1 AND u.id = $2 AND (NOT $3 OR NOT u.private)")))
+            .bind(id).bind(user_id).bind(global).fetch_optional(&self.0).await?.unwrap_or(0))
     }
 
     /// A user's whole history, oldest first.
     // shortcut: decodes every chunk on each command (~25 for 100k listens); read only the newest chunks for short periods if this gets slow.
-    pub async fn history(&self, user_id: i32) -> Result<Vec<Entry>> {
-        let chunks: Vec<Vec<u8>> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 ORDER BY seq")
-            .bind(user_id).fetch_all(&self.0).await?;
-        let mut out = Vec::with_capacity(chunks.len() * CHUNK);
-        for c in &chunks {
-            out.extend(history::decode(c)?);
+    pub async fn history(&self, user: &User, guild: Option<i64>) -> Result<Option<Vec<Entry>>> {
+        let chunks: Vec<Option<Vec<u8>>> = sqlx::query_scalar(
+            "SELECT h.data FROM users u LEFT JOIN history h ON h.user_id = u.id
+             WHERE u.id = $1 AND u.lb_name = $2 AND ($3::bigint IS NULL OR EXISTS (
+                 SELECT 1 FROM guild_members m WHERE m.guild_hash = $3 AND m.user_id = u.id
+             )) ORDER BY h.seq",
+        ).bind(user.id).bind(&user.lb_name).bind(guild.map(|id| self.1.id(id))).fetch_all(&self.0).await?;
+        if chunks.is_empty() {
+            return Ok(None);
         }
-        Ok(out)
+        let mut out = Vec::with_capacity(chunks.len() * CHUNK);
+        for chunk in chunks.iter().flatten() {
+            out.extend(history::decode(chunk)?);
+        }
+        Ok(Some(out))
     }
 
     /// The artist of each track.
@@ -539,26 +560,36 @@ impl Db {
             .bind(self.1.id(guild)).bind(user_id).fetch_one(&self.0).await?)
     }
 
-    /// Stores one chunk of a server's members (only users registered with the bot are kept).
+    /// Only users registered with the bot are kept.
     pub async fn add_members(&self, guild: i64, members: &[(i64, String)]) -> Result<()> {
+        self.write_members(&self.0, guild, members).await
+    }
+
+    pub async fn replace_members(&self, guild: i64, members: Vec<(i64, String)>) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        let ids: Vec<i64> = members.iter().map(|(id, _)| self.1.id(*id)).collect();
+        sqlx::query("DELETE FROM guild_members gm WHERE gm.guild_hash = $1 AND NOT EXISTS (
+                     SELECT 1 FROM users u WHERE u.id = gm.user_id AND u.discord_hash = ANY($2))")
+            .bind(self.1.id(guild)).bind(&ids).execute(&mut *tx).await?;
+        self.write_members(&mut *tx, guild, &members).await?;
+        Ok(tx.commit().await?)
+    }
+
+    async fn write_members<'e>(&self, executor: impl sqlx::PgExecutor<'e>, guild: i64, members: &[(i64, String)]) -> Result<()> {
         let (ids, names): (Vec<i64>, Vec<&str>) = members.iter().map(|(i, n)| (self.1.id(*i), n.as_str())).unzip();
         sqlx::query(
             "INSERT INTO guild_members (guild_hash, user_id, name)
              SELECT $1, u.id, m.n FROM unnest($2::bigint[], $3::text[]) m(d, n) JOIN users u ON u.discord_hash = m.d
+             ORDER BY u.id FOR KEY SHARE OF u
              ON CONFLICT (guild_hash, user_id) DO UPDATE SET name = EXCLUDED.name WHERE guild_members.name <> EXCLUDED.name",
         )
-        .bind(self.1.id(guild)).bind(&ids).bind(&names).execute(&self.0).await?;
+        .bind(self.1.id(guild)).bind(&ids).bind(&names).execute(executor).await?;
         Ok(())
     }
 
     pub async fn remove_member(&self, guild: i64, discord_id: i64) -> Result<()> {
         sqlx::query("DELETE FROM guild_members WHERE guild_hash = $1 AND user_id = (SELECT id FROM users WHERE discord_hash = $2)")
             .bind(self.1.id(guild)).bind(self.1.id(discord_id)).execute(&self.0).await?;
-        Ok(())
-    }
-
-    pub async fn clear_guild(&self, guild: i64) -> Result<()> {
-        sqlx::query("DELETE FROM guild_members WHERE guild_hash = $1").bind(self.1.id(guild)).execute(&self.0).await?;
         Ok(())
     }
 
@@ -619,7 +650,7 @@ async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
     )
     .bind(user_id).bind(&tracks).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM history WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
-    sqlx::query("UPDATE users SET listens = 0, obscurity = NULL WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("UPDATE users SET listens = 0, last_ts = 0, count_offset = 0, obscurity = NULL WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -665,21 +696,21 @@ mod tests {
         assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.plays)).collect::<Vec<_>>(), [("Alice", 3), ("Bob", 1)]);
         assert_eq!((rows[0].listeners, rows[0].total), (2, 4));
         let (track, _) = db.find(Kind::Track, "radiohead", Some("CREEP")).await?.unwrap();
-        assert_eq!(db.plays(Kind::Track, track, a).await?, 2);
+        assert_eq!(db.plays(Kind::Track, track, a, false).await?, 2);
         // History commands read the blobs back and name what they count.
-        assert_eq!(db.history(a).await?.iter().map(|e| e.ts).collect::<Vec<_>>(), [100, 200, 300]);
+        assert_eq!(db.history(&db.user(a).await?, None).await?.unwrap().iter().map(|e| e.ts).collect::<Vec<_>>(), [100, 200, 300]);
         assert_eq!(db.track_artists(&[track]).await?[&track], artist);
         assert!(db.names(Kind::Track, &[track]).await?[&track].eq_ignore_ascii_case("Radiohead - Creep"));
         assert!(db.names(Kind::Artist, &[artist]).await?[&artist].eq_ignore_ascii_case("Radiohead"));
         let mut plays = db.member_artist_plays(10, &[artist]).await?;
-        plays.sort();
+        plays.sort_by(|a, b| a.1.cmp(&b.1));
         assert_eq!(plays, [(a, "Alice".into(), 3, artist, 3), (b, "Bob".into(), 1, artist, 1)]);
         assert!(db.is_member(10, b).await? && !db.is_member(11, b).await?);
         // A hand-typed query is cleaned the same way as stored listens.
         assert_eq!(db.find(Kind::Track, "Radiohead feat. X", Some("Creep (Remastered)")).await?.map(|r| r.0), Some(track));
         assert_eq!(db.user(a).await?.last_ts, 300);
         assert_eq!(db.user(a).await?.listens, 3, "duplicate timestamp must not be counted");
-        db.finish_index(a, 5).await?;
+        db.finish_index(a, Some(5)).await?;
         assert_eq!(db.user(a).await?.count_offset, 2);
         assert_eq!(db.user(a).await?.lb_token, None, "the token is deleted once the first index is done");
         // Only users who listened in the last 30 days get the background refresh.
@@ -694,6 +725,80 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.plays).collect::<Vec<_>>(), [2], "only bob is left, with his two listens");
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM user_tracks WHERE user_id = $1").bind(a).fetch_one(&db.0).await?;
         assert_eq!(left, 0);
+        db.delete_user(b).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_membership_write_cannot_survive_account_deletion() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let discord_id = 106;
+        let id = db.upsert_user(discord_id, "membership-delete-test", "token").await?;
+        let members = [(discord_id, "Display name".into())];
+        db.add_members(106, &members).await?;
+
+        let mut deletion = db.0.begin().await?;
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(&mut *deletion).await?;
+        let write = db.add_members(107, &members);
+        tokio::pin!(write);
+        // A different guild has no row to contend on. The writer must wait for the parent user.
+        tokio::select! {
+            result = &mut write => panic!("membership write finished before deletion committed: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        deletion.commit().await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), write).await??;
+
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM guild_members WHERE user_id = $1")
+            .bind(id).fetch_one(&db.0).await?;
+        assert_eq!(remaining, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reindex_accounts_and_private_rows() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let discord_id = 101;
+        let id = db.upsert_user(discord_id, "first", "token").await?;
+        let history = db.intern(&[listen(200, "Audit Artist", "Song", None)]).await?;
+        let track = history[0].track;
+        db.store(id, history.clone(), true).await?;
+        db.finish_index(id, Some(1)).await?;
+        let first = db.user(id).await?;
+
+        db.toggle_private(id).await?;
+        assert_eq!(db.plays(Kind::Track, track, id, true).await?, 0);
+        assert_eq!(db.plays(Kind::Track, track, id, false).await?, 1);
+        db.add_members(110, &[(discord_id, "Old name".into())]).await?;
+        assert_eq!(db.history(&first, Some(110)).await?, Some(history.clone()));
+        db.replace_members(110, Vec::new()).await?;
+        assert!(db.history(&first, Some(110)).await?.is_none());
+        assert!(!db.is_member(110, id).await?);
+        db.set_prefix(110, "!").await?;
+        db.add_members(110, &[(discord_id, "Previous installation".into())]).await?;
+        db.forget_guild(110).await?;
+        assert!(db.prefix(110).await?.is_none());
+        assert!(!db.is_member(110, id).await?);
+
+        db.store(id, vec![Entry { ts: 100, ..history[0] }], true).await?;
+        assert_eq!(db.user(id).await?.last_ts, 100);
+        db.store(id, Vec::new(), true).await?;
+        assert_eq!(db.user(id).await?.last_ts, 0);
+        assert!(db.history(&first, None).await?.unwrap().is_empty());
+        assert_eq!(db.upsert_user(discord_id, "second", "token").await?, id);
+        assert!(!db.user(id).await?.indexed);
+        db.finish_index(id, None).await?;
+        db.store(id, history.clone(), false).await?;
+        assert!(db.history(&first, None).await?.is_none());
+        assert_eq!(db.history(&db.user(id).await?, None).await?, Some(history.clone()));
+        assert!(db.indexed_account(&first).await?.is_none());
+        assert_eq!(db.user(id).await?.count_offset(), 0);
+        db.delete_user(id).await?;
+        assert!(db.store(id, history, false).await.is_err());
+        assert!(db.history(&first, None).await?.is_none());
         Ok(())
     }
 

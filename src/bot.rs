@@ -1,6 +1,6 @@
 //! Discord side: prefix and slash commands are parsed into the same `Cmd` and run by `run`.
 
-use std::{collections::HashMap, sync::{Arc, RwLock}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -25,7 +25,7 @@ use twilight_model::{
     gateway::payload::outgoing::RequestGuildMembers,
     guild::Permissions,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
-    id::{Id, marker::ApplicationMarker},
+    id::{Id, marker::{ApplicationMarker, GuildMarker}},
     user::User,
 };
 use twilight_util::builder::{
@@ -58,12 +58,182 @@ pub struct Bot {
     pub chart_uses: std::sync::Mutex<HashMap<i64, (std::time::Instant, u8)>>,
     /// Autocomplete lists per Discord id (see `suggest`).
     pub suggest_cache: crate::suggest::Cache,
+    pub members: tokio::sync::Mutex<MemberState>,
+    pub chart_slots: tokio::sync::Semaphore,
+    pub roster_gate: std::sync::Mutex<RosterGate>,
 }
 
 /// (artist, album or track name, (playing track name, its mapping))
 pub(crate) type Subject = (String, Option<String>, (Option<String>, Value));
 
 pub type PopularityCache = HashMap<(&'static str, String), (std::time::Instant, Option<(i64, i64)>)>;
+
+const COMMAND_MEMBERSHIP_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+pub(crate) struct MemberState {
+    refreshes: HashMap<i64, MemberRefresh>,
+    departures: HashMap<(i64, i64), Instant>,
+    refreshed: HashMap<i64, Instant>,
+}
+
+impl MemberState {
+    fn accepts_command(&self, guild: i64, user: i64, received: Instant) -> bool {
+        received.elapsed() < COMMAND_MEMBERSHIP_TTL
+            && self.refreshed.get(&guild).is_none_or(|completed| *completed < received)
+            && self.departures.get(&(guild, user)).is_none_or(|left| *left < received)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RosterGate {
+    pending: HashMap<i64, usize>,
+    ready: HashMap<i64, u64>,
+    revision: u64,
+    repairs: HashMap<i64, (Instant, Repair)>,
+    cleanup: HashSet<i64>,
+    recovery_lifecycle: HashMap<i64, Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Repair {
+    Refresh,
+    Overflow,
+    Join(String),
+    Unavailable,
+    Leave,
+}
+
+impl Repair {
+    fn coalesces(&self) -> bool {
+        *self != Self::Refresh
+    }
+}
+
+impl RosterGate {
+    pub(crate) fn enqueue(&mut self, guild: i64, invalidate: bool) {
+        *self.pending.entry(guild).or_default() += 1;
+        self.revision += 1;
+        if invalidate {
+            self.ready.remove(&guild);
+        } else if let Some(revision) = self.ready.get_mut(&guild) {
+            *revision = self.revision;
+        }
+    }
+
+    pub(crate) fn complete(&mut self, guild: i64) {
+        if let Some(n) = self.pending.get_mut(&guild) {
+            *n -= 1;
+            if *n == 0 {
+                self.pending.remove(&guild);
+            }
+        }
+    }
+
+    pub(crate) fn recover_event(&mut self, guild: i64, event: &Event, received: Instant) {
+        use twilight_model::gateway::payload::incoming::GuildCreate;
+        let repair = match event {
+            Event::GuildCreate(g) => match &**g {
+                GuildCreate::Available(g) => Repair::Join(g.name.clone()),
+                GuildCreate::Unavailable(_) => Repair::Unavailable,
+            },
+            Event::GuildDelete(g) if g.unavailable.unwrap_or(false) => Repair::Unavailable,
+            Event::GuildDelete(_) => Repair::Leave,
+            _ if self.coalescing(guild) => return,
+            _ => Repair::Overflow,
+        };
+        self.schedule_recovery(guild, repair, received);
+    }
+
+    fn schedule_recovery(&mut self, guild: i64, repair: Repair, received: Instant) {
+        if repair == Repair::Leave {
+            self.cleanup.insert(guild);
+        }
+        self.ready.remove(&guild);
+        if repair != Repair::Overflow {
+            if self.recovery_lifecycle.get(&guild).is_some_and(|&latest| latest > received) {
+                return;
+            }
+            self.recovery_lifecycle.insert(guild, received);
+        }
+        self.repairs.insert(guild, (Instant::now(), repair));
+    }
+
+    pub(crate) fn coalescing(&self, guild: i64) -> bool {
+        self.cleanup.contains(&guild) || self.repairs.get(&guild).is_some_and(|(_, repair)| repair.coalesces())
+    }
+
+    fn retry(&mut self, guild: i64, repair: Repair, cleanup: bool) {
+        if cleanup || repair == Repair::Leave {
+            self.cleanup.insert(guild);
+        }
+        self.ready.remove(&guild);
+        let due = Instant::now() + Duration::from_secs(5);
+        match self.repairs.entry(guild) {
+            std::collections::hash_map::Entry::Occupied(mut entry)
+                if !entry.get().1.coalesces() || (cleanup && entry.get().1 == Repair::Overflow) =>
+            {
+                let deadline = entry.get().0.min(due);
+                entry.insert((deadline, repair));
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => { entry.insert((due, repair)); }
+            _ => {}
+        }
+    }
+
+    fn next_repair(&mut self, shard: u32, total: u32) -> Option<(i64, Repair, bool)> {
+        let (&guild, _) = self.repairs.iter().filter(|(guild, (due, _))| {
+            (**guild as u64 >> 22) % u64::from(total) == u64::from(shard)
+                && *due <= Instant::now()
+                && !self.pending.contains_key(guild)
+        }).min_by_key(|(_, (due, _))| *due)?;
+        let (_, repair) = self.repairs.remove(&guild)?;
+        self.recovery_lifecycle.remove(&guild);
+        Some((guild, repair, self.cleanup.remove(&guild)))
+    }
+
+    fn mark_ready(&mut self, guild: i64) {
+        if self.coalescing(guild) { return; }
+        self.repairs.remove(&guild);
+        self.revision += 1;
+        self.ready.insert(guild, self.revision);
+    }
+
+    fn ticket(&self, guild: i64) -> Option<u64> {
+        if self.pending.contains_key(&guild) {
+            return None;
+        }
+        self.ready.get(&guild).copied()
+    }
+}
+
+struct MemberRefresh {
+    nonce: String,
+    started: Instant,
+    chunks: HashSet<u32>,
+    members: HashMap<i64, String>,
+    changes: HashMap<i64, Option<String>>,
+}
+
+impl MemberRefresh {
+    fn complete(&mut self, index: u32, count: u32, members: impl IntoIterator<Item = (i64, String)>) -> bool {
+        if index >= count || !self.chunks.insert(index) {
+            return false;
+        }
+        self.members.extend(members);
+        if self.chunks.len() != count as usize {
+            return false;
+        }
+        for (id, name) in self.changes.drain() {
+            if let Some(name) = name {
+                self.members.insert(id, name);
+            } else {
+                self.members.remove(&id);
+            }
+        }
+        true
+    }
+}
 
 /// (kind, lowercase artist, lowercase album/track)
 pub type ArtKey = (Kind, String, String);
@@ -133,6 +303,7 @@ pub(crate) enum Hc {
 }
 
 pub(crate) struct Ctx {
+    received: Instant,
     pub discord_id: i64,
     pub guild: Option<i64>,
     pub name: String,
@@ -431,57 +602,213 @@ impl Bot {
         &self.ingest.db
     }
 
-    pub async fn handle(self: Arc<Self>, event: Event, sender: MessageSender) {
-        let result = match event {
-            Event::MessageCreate(msg) => self.on_message(&msg).await,
-            Event::InteractionCreate(i) => self.on_interaction(&i, &sender).await,
+    pub(crate) fn reserve_login(&self, event: &Event) -> Option<crate::ingest::BusyGuard> {
+        let Event::InteractionCreate(interaction) = event else { return None };
+        let Some(InteractionData::ModalSubmit(data)) = &interaction.data else { return None };
+        if data.custom_id != "login" {
+            return None;
+        }
+        self.ingest.claim(self.db().1.id(interaction.author_id()?.get() as i64))
+    }
+
+    pub async fn handle(self: Arc<Self>, event: Event, sender: MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) {
+        if matches!(&event, Event::GuildCreate(_) | Event::GuildDelete(_))
+            && let Some(guild) = event.guild_id().map(|id| id.get() as i64)
+        {
+            let mut gate = self.roster_gate.lock().unwrap();
+            if gate.coalescing(guild) {
+                gate.recover_event(guild, &event, received);
+                return;
+            }
+        }
+        let roster = match &event {
+            Event::GuildCreate(_) | Event::GuildDelete(_) | Event::MemberChunk(_) | Event::MemberAdd(_) | Event::MemberRemove(_) => event.guild_id(),
+            _ => None,
+        };
+        let leaves = matches!(&event, Event::GuildDelete(g) if !g.unavailable.unwrap_or(false));
+        if let Err(e) = self.handle_event(event, &sender, received, login_guard).await {
+            if let Some(guild) = roster {
+                self.roster_gate.lock().unwrap().retry(guild.get() as i64, if leaves { Repair::Leave } else { Repair::Refresh }, leaves);
+            }
+            tracing::error!(error = ?e, "event handler failed");
+        }
+    }
+
+    async fn handle_event(&self, event: Event, sender: &MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) -> Result<()> {
+        match event {
+            Event::MessageCreate(msg) => self.on_message(&msg, received).await,
+            Event::InteractionCreate(i) => self.on_interaction(&i, sender, received, login_guard).await,
             Event::GuildCreate(g) => {
                 let id = g.id();
-                if let twilight_model::gateway::payload::incoming::GuildCreate::Available(g) = &*g {
-                    self.guild_names.write().unwrap().insert(id.get() as i64, g.name.clone());
-                }
-                // Rebuild the member list; Discord sends it in MEMBER_CHUNK parts.
-                let prefix = self.db().prefix(id.get() as i64).await;
-                if let Ok(Some(p)) = &prefix {
-                    self.prefixes.write().unwrap().insert(id.get() as i64, p.clone());
-                }
-                prefix.and(self.db().clear_guild(id.get() as i64).await).and_then(|()| {
-                    Ok(sender.command(&RequestGuildMembers::builder(id).query("", None))?)
-                })
+                self.roster_gate.lock().unwrap().ready.remove(&(id.get() as i64));
+                self.members.lock().await.refreshes.remove(&(id.get() as i64));
+                let twilight_model::gateway::payload::incoming::GuildCreate::Available(g) = &*g else {
+                    let mut gate = self.roster_gate.lock().unwrap();
+                    if !gate.coalescing(id.get() as i64) { gate.repairs.remove(&(id.get() as i64)); }
+                    return Ok(());
+                };
+                self.guild_names.write().unwrap().insert(id.get() as i64, g.name.clone());
+                self.refresh_guild(id, sender).await
             }
             // `unavailable` means an outage; otherwise the bot was removed and keeps nothing about the server.
-            Event::GuildDelete(g) if !g.unavailable.unwrap_or(false) => {
+            Event::GuildDelete(g) => {
                 let id = g.id.get() as i64;
-                self.prefixes.write().unwrap().remove(&id);
-                self.guild_names.write().unwrap().remove(&id);
-                self.db().forget_guild(id).await
+                {
+                    let mut gate = self.roster_gate.lock().unwrap();
+                    gate.ready.remove(&id);
+                    if !gate.coalescing(id) { gate.repairs.remove(&id); }
+                }
+                if g.unavailable.unwrap_or(false) {
+                    self.members.lock().await.refreshes.remove(&id);
+                    return Ok(());
+                }
+                self.forget_guild(id).await
             }
             Event::GuildUpdate(g) => {
                 self.guild_names.write().unwrap().insert(g.id.get() as i64, g.name.clone());
                 Ok(())
             }
             Event::MemberChunk(c) => {
-                let members: Vec<(i64, String)> = c
-                    .members
-                    .iter()
-                    .map(|m| (m.user.id.get() as i64, display_name(&m.user, m.nick.as_deref())))
-                    .collect();
-                self.db().add_members(c.guild_id.get() as i64, &members).await
+                let guild = c.guild_id.get() as i64;
+                let mut state = self.members.lock().await;
+                let refreshes = &mut state.refreshes;
+                if let Some(refresh) = refreshes.get_mut(&guild)
+                    && c.nonce.as_deref() == Some(refresh.nonce.as_str())
+                    && refresh.complete(c.chunk_index, c.chunk_count, c.members.iter().map(|m| {
+                        (m.user.id.get() as i64, display_name(&m.user, m.nick.as_deref()))
+                    }))
+                {
+                    let refresh = refreshes.remove(&guild).expect("refresh just completed");
+                    self.db().replace_members(guild, refresh.members.into_iter().collect()).await?;
+                    state.refreshed.insert(guild, Instant::now());
+                    self.roster_gate.lock().unwrap().mark_ready(guild);
+                }
+                Ok(())
             }
             Event::MemberAdd(m) => {
-                let entry = (m.member.user.id.get() as i64, display_name(&m.member.user, m.member.nick.as_deref()));
-                self.db().add_members(m.guild_id.get() as i64, &[entry]).await
+                let name = display_name(&m.member.user, m.member.nick.as_deref());
+                self.member_change(m.guild_id.get() as i64, m.member.user.id.get() as i64, Some(name)).await
             }
             Event::MemberUpdate(m) => {
-                let entry = (m.user.id.get() as i64, display_name(&m.user, m.nick.as_deref()));
-                self.db().add_members(m.guild_id.get() as i64, &[entry]).await
+                let name = display_name(&m.user, m.nick.as_deref());
+                self.member_change(m.guild_id.get() as i64, m.user.id.get() as i64, Some(name)).await
             }
-            Event::MemberRemove(m) => self.db().remove_member(m.guild_id.get() as i64, m.user.id.get() as i64).await,
+            Event::MemberRemove(m) => self.member_change(m.guild_id.get() as i64, m.user.id.get() as i64, None).await,
             _ => Ok(()),
-        };
-        if let Err(e) = result {
-            tracing::error!(error = ?e, "event handler failed");
         }
+    }
+
+    async fn refresh_guild(&self, id: Id<GuildMarker>, sender: &MessageSender) -> Result<()> {
+        if let Some(prefix) = self.db().prefix(id.get() as i64).await? {
+            self.prefixes.write().unwrap().insert(id.get() as i64, prefix);
+        }
+        self.request_members(id, sender).await
+    }
+
+    pub(crate) async fn repair_roster(&self, shard: u32, total: u32, sender: &MessageSender) {
+        let Some((guild, repair, cleanup)) = self.roster_gate.lock().unwrap().next_repair(shard, total) else { return };
+        if repair.coalesces() || cleanup {
+            self.members.lock().await.refreshes.remove(&guild);
+        }
+        if cleanup && let Err(error) = self.forget_guild(guild).await {
+            tracing::warn!(guild, ?error, "couldn't discard previous server installation");
+            self.roster_gate.lock().unwrap().retry(guild, repair, true);
+            return;
+        }
+        let id = Id::new(guild as u64);
+        let result = match &repair {
+            Repair::Leave | Repair::Unavailable => Ok(()),
+            Repair::Join(name) => {
+                self.guild_names.write().unwrap().insert(guild, name.clone());
+                self.refresh_guild(id, sender).await
+            }
+            Repair::Refresh | Repair::Overflow => self.refresh_guild(id, sender).await,
+        };
+        if let Err(error) = result {
+            tracing::warn!(guild, ?error, "couldn't repair server roster");
+            self.roster_gate.lock().unwrap().retry(guild, Repair::Refresh, false);
+        }
+    }
+
+    async fn forget_guild(&self, guild: i64) -> Result<()> {
+        self.guild_names.write().unwrap().remove(&guild);
+        self.prefixes.write().unwrap().remove(&guild);
+        let mut state = self.members.lock().await;
+        state.refreshes.remove(&guild);
+        state.refreshed.insert(guild, Instant::now());
+        self.db().forget_guild(guild).await
+    }
+
+    async fn request_members(&self, guild: Id<GuildMarker>, sender: &MessageSender) -> Result<()> {
+        static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
+        let mut state = self.members.lock().await;
+        let refreshes = &mut state.refreshes;
+        let key = guild.get() as i64;
+        let timeout = Duration::from_secs(120);
+        if let Some(refresh) = refreshes.get(&key)
+            && refresh.started.elapsed() < timeout
+        {
+            self.roster_gate.lock().unwrap().repairs.entry(key).or_insert((refresh.started + timeout, Repair::Refresh));
+            return Ok(());
+        }
+        let nonce = NEXT_NONCE.fetch_add(1, Ordering::Relaxed).to_string();
+        sender.command(&RequestGuildMembers::builder(guild).nonce(&nonce).query("", None))?;
+        let started = Instant::now();
+        self.roster_gate.lock().unwrap().repairs.entry(key).or_insert((started + timeout, Repair::Refresh));
+        refreshes.insert(key, MemberRefresh {
+            nonce, started, chunks: HashSet::new(), members: HashMap::new(), changes: HashMap::new(),
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn prune_member_refreshes(&self) {
+        let mut state = self.members.lock().await;
+        state.refreshes.retain(|_, r| r.started.elapsed() < Duration::from_secs(120));
+        state.departures.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
+        state.refreshed.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
+    }
+
+    async fn member_change(&self, guild: i64, discord_id: i64, name: Option<String>) -> Result<()> {
+        let mut state = self.members.lock().await;
+        if let Some(refresh) = state.refreshes.get_mut(&guild) {
+            refresh.changes.insert(discord_id, name.clone());
+        }
+        match name {
+            Some(name) => self.db().add_members(guild, &[(discord_id, name)]).await,
+            None => {
+                state.departures.insert((guild, discord_id), Instant::now());
+                self.db().remove_member(guild, discord_id).await
+            }
+        }
+    }
+
+    pub(crate) fn roster_ticket(&self, guild: i64) -> Option<u64> {
+        self.roster_gate.lock().unwrap().ticket(guild)
+    }
+
+    pub(crate) async fn roster_read<T>(
+        &self,
+        guild: Option<i64>,
+        query: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<Option<T>> {
+        let Some(guild) = guild else { return query.await.map(Some) };
+        let Some(ticket) = self.roster_ticket(guild) else { return Ok(None) };
+        let value = query.await?;
+        Ok((self.roster_ticket(guild) == Some(ticket)).then_some(value))
+    }
+
+    pub(crate) async fn current_member(&self, guild: i64, user: i32) -> Result<Option<bool>> {
+        self.roster_read(Some(guild), self.db().is_member(guild, user)).await
+    }
+
+    async fn remember_member(&self, ctx: &Ctx, guild: i64) -> Result<()> {
+        let state = self.members.lock().await;
+        if self.guild_names.read().unwrap().contains_key(&guild)
+            && state.accepts_command(guild, ctx.discord_id, ctx.received)
+        {
+            self.db().add_members(guild, &[(ctx.discord_id, ctx.name.clone())]).await?;
+        }
+        Ok(())
     }
 
     fn prefix(&self, guild: Option<i64>) -> String {
@@ -490,7 +817,7 @@ impl Bot {
             .unwrap_or_else(|| DEFAULT_PREFIX.to_owned())
     }
 
-    async fn on_message(&self, msg: &Message) -> Result<()> {
+    async fn on_message(&self, msg: &Message, received: Instant) -> Result<()> {
         if msg.author.bot {
             return Ok(());
         }
@@ -508,6 +835,7 @@ impl Bot {
         tracing::info!(user = %self.db().1.log_id(msg.author.id.get() as i64), cmd = name, "text command");
 
         let ctx = Ctx {
+            received,
             discord_id: msg.author.id.get() as i64,
             guild,
             name: display_name(&msg.author, msg.member.as_ref().and_then(|m| m.nick.as_deref())),
@@ -531,9 +859,10 @@ impl Bot {
         Ok(())
     }
 
-    async fn on_interaction(&self, i: &Interaction, sender: &MessageSender) -> Result<()> {
+    async fn on_interaction(&self, i: &Interaction, sender: &MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) -> Result<()> {
         let Some(user) = i.author() else { return Ok(()) };
         let ctx = Ctx {
+            received,
             discord_id: user.id.get() as i64,
             guild: i.guild_id.map(|g| g.get() as i64),
             name: display_name(user, i.member.as_ref().and_then(|m| m.nick.as_deref())),
@@ -546,15 +875,20 @@ impl Bot {
             Some(InteractionData::ApplicationCommand(data)) => {
                 let Some(cmd) = parse_slash(data) else { return Ok(()) };
                 if cmd == Cmd::RefreshMembers {
-                    // Discord checks the permission (MANAGE_GUILD); members arrive in MEMBER_CHUNK.
+                    // Acknowledge before waiting for any roster write already in progress.
+                    self.defer(i, true).await?;
                     let text = match i.guild_id {
-                        Some(g) => {
-                            sender.command(&RequestGuildMembers::builder(g).query("", None))?;
-                            "Reloading the member list; WhoKnows will reflect it in a few seconds."
-                        }
+                        Some(g) => match self.request_members(g, sender).await {
+                            Ok(()) => "Reloading the member list. WhoKnows will reflect it once the list is complete.",
+                            Err(e) => {
+                                tracing::warn!(error = ?e, "couldn't request server membership");
+                                "Couldn't request the member list. Please try again."
+                            }
+                        },
                         None => "This command only works in servers.",
                     };
-                    return self.ephemeral(i, text).await;
+                    client.update_response(&i.token).flags(V2).components(Some(&card(&reply(text), &[]))).await?;
+                    return Ok(());
                 }
                 if cmd == Cmd::Login {
                     client.create_response(i.id, &i.token, &login_modal()).await?;
@@ -603,9 +937,13 @@ impl Bot {
                 update.keep_attachment_ids(&[]).attachments(&out.files).await?;
             }
             Some(InteractionData::ModalSubmit(data)) if data.custom_id == "login" => {
-                self.defer(i, true).await?;
-                let token = data.components.iter().find_map(|c| modal_values(c, "token")).and_then(|v| v.into_iter().next()).unwrap_or_default();
-                let out = self.login(&ctx, token.trim(), &i.token).await.unwrap_or_else(error_reply);
+                let guard = Self::acknowledge_login(login_guard, self.defer(i, true)).await?;
+                let out = if let Some(guard) = guard {
+                    let token = data.components.iter().find_map(|c| modal_values(c, "token")).and_then(|v| v.into_iter().next()).unwrap_or_default();
+                    self.login(&ctx, token.trim(), &i.token, guard).await.unwrap_or_else(error_reply)
+                } else {
+                    reply("Your account is already being linked or updated. Try again shortly.")
+                };
                 client.update_response(&i.token).flags(V2).components(Some(&card(&out, &[]))).await?;
             }
             _ => {}
@@ -627,23 +965,27 @@ impl Bot {
         Ok(())
     }
 
-    async fn login(&self, ctx: &Ctx, token: &str, interaction_token: &str) -> Result<Embed> {
-        // A running index would write the old account's data over the new one.
-        if let Some(old) = self.db().user_by_discord(ctx.discord_id).await?
-            && self.ingest.is_busy(old.id)
-        {
-            return Ok(reply("Your history is still downloading. Try again when it finishes."));
-        }
+    async fn acknowledge_login(
+        guard: Option<crate::ingest::BusyGuard>,
+        acknowledge: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<Option<crate::ingest::BusyGuard>> {
+        acknowledge.await?;
+        Ok(guard)
+    }
+
+    async fn login(&self, ctx: &Ctx, token: &str, interaction_token: &str, guard: crate::ingest::BusyGuard) -> Result<Embed> {
         let Some(lb_name) = self.ingest.lb.validate_token(token).await? else {
             return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
         };
         let user_id = self.db().upsert_user(ctx.discord_id, &lb_name, token).await?;
         self.forget_suggestions(user_id);
-        if let Some(g) = ctx.guild {
-            self.db().add_members(g, &[(ctx.discord_id, ctx.name.clone())]).await?;
+        if let Some(g) = ctx.guild
+            && let Err(e) = self.remember_member(ctx, g).await
+        {
+            tracing::warn!(error = ?e, "couldn't register server membership during login");
         }
         // Each /login downloads the full history once; the token is deleted when that finishes.
-        self.notify_when_indexed(user_id, ctx.discord_id, interaction_token.to_owned());
+        self.notify_when_indexed(user_id, ctx.discord_id, interaction_token.to_owned(), guard);
         let mut text = format!(
             "Connected as **{lb_name}**. Your full history is downloading as a ListenBrainz export. Large accounts can take a few minutes. You'll get a message when it's done and your token has been deleted."
         );
@@ -656,11 +998,11 @@ impl Bot {
 
     /// Indexes in the background and tells the user when it's done: as a reply to their /login while Discord
     /// still accepts one (15 minutes), else in a DM. The raw Discord id lives only in this task, never in the database.
-    fn notify_when_indexed(&self, user_id: i32, discord_id: i64, interaction_token: String) {
+    fn notify_when_indexed(&self, user_id: i32, discord_id: i64, interaction_token: String, guard: crate::ingest::BusyGuard) {
         let (ingest, http, app_id) = (self.ingest.clone(), self.http.clone(), self.app_id);
         tokio::spawn(async move {
             let started = std::time::Instant::now();
-            let text = match ingest.index_now(user_id).await {
+            let text = match ingest.index_now(user_id, guard).await {
                 Ok(Some(n)) => format!(
                     "Your history is downloaded: **{n}** listens. Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
                 ),
@@ -720,7 +1062,7 @@ impl Bot {
     pub(crate) async fn registered(&self, ctx: &Ctx) -> Result<Option<crate::db::User>> {
         let user = self.db().user_by_discord(ctx.discord_id).await?;
         if let (Some(_), Some(g)) = (&user, ctx.guild) {
-            self.db().add_members(g, &[(ctx.discord_id, ctx.name.clone())]).await?;
+            self.remember_member(ctx, g).await?;
         }
         Ok(user)
     }
@@ -761,7 +1103,7 @@ impl Bot {
                 }
             },
             Cmd::Update => {
-                if self.ingest.is_busy(user.id) {
+                if self.ingest.is_busy(user.discord_hash) {
                     return Ok(reply("Your history is downloading now. It will be up to date when it finishes."));
                 }
                 if !user.indexed {
@@ -787,7 +1129,7 @@ impl Bot {
                 let Some((t, playing, mapping)) = now? else { return Ok(reply("No listens yet.")) };
                 let plays = async {
                     Ok::<_, anyhow::Error>(match self.db().find(Kind::Artist, &t.artist_name, None).await? {
-                        Some((id, _)) => self.db().plays(Kind::Artist, id, user.id).await?,
+                        Some((id, _)) => self.db().plays(Kind::Artist, id, user.id, false).await?,
                         None => 0,
                     })
                 };
@@ -811,8 +1153,12 @@ impl Bot {
                 Ok(with_art(embed, art))
             }
             Cmd::Wk { kind, global, query } => {
-                if !global && ctx.guild.is_none() {
+                let guild = if global { None } else { ctx.guild };
+                if !global && guild.is_none() {
                     return Ok(reply("Server WhoKnows only works in servers. Use `gw` for global."));
+                }
+                if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
+                    return Ok(crate::hist::roster_pending());
                 }
                 let (artist, name, now) = match self.subject(&user, kind, query).await? {
                     Ok(s) => s,
@@ -828,18 +1174,23 @@ impl Bot {
                     }
                     return Ok(reply(text));
                 };
-                let guild = if global { None } else { ctx.guild };
-                let rows = self.db().who_knows(kind, id, guild).await?;
                 let (track, album) = match kind {
                     Kind::Artist => (now.0, None),
                     Kind::Album => (now.0, name.as_deref()),
                     Kind::Track => (name.clone(), None),
                 };
-                let art = self.art(kind, &artist, track.as_deref(), album, now.1);
-                let own = self.db().plays(kind, id, user.id);
-                let (mut art, own) = tokio::join!(art, own);
+                if guild.is_some_and(|guild| self.roster_ticket(guild).is_none()) {
+                    return Ok(crate::hist::roster_pending());
+                }
+                let mut art = self.art(kind, &artist, track.as_deref(), album, now.1).await;
+                let counts = async {
+                    tokio::try_join!(self.db().who_knows(kind, id, guild), self.db().plays(kind, id, user.id, global))
+                };
+                let Some((rows, own)) = self.roster_read(guild, counts).await? else {
+                    return Ok(crate::hist::roster_pending());
+                };
                 let tags = art.tags.take();
-                let embed = self.who_knows_embed(&user, kind, own?, global, ctx, &title, &rows, tags, indexing_note);
+                let embed = self.who_knows_embed(&user, kind, own, global, ctx, &title, &rows, tags, indexing_note);
                 Ok(with_art(embed, art))
             }
             Cmd::Privacy => {
@@ -854,9 +1205,9 @@ impl Bot {
                 Ok(reply("All your data will be deleted. To confirm, run `/remove confirm:True` or `,remove confirm`."))
             }
             Cmd::Remove { confirm: true } => {
-                if self.ingest.is_busy(user.id) {
-                    return Ok(reply("Your data can't be deleted while your history is downloading. Try again shortly."));
-                }
+                let Some(_guard) = self.ingest.claim(user.discord_hash) else {
+                    return Ok(reply("Your data can't be deleted while your account is being linked or updated. Try again shortly."));
+                };
                 self.db().delete_user(user.id).await?;
                 self.forget_suggestions(user.id);
                 Ok(reply("Your account and all your data were deleted."))
@@ -1246,6 +1597,219 @@ const HELP: &str = "**Commands** (default prefix `,`; each one also exists as a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn reply_after(
+        listener: tokio::net::TcpListener,
+        action: impl std::future::Future<Output = Result<()>>,
+        body: &str,
+    ) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = [0; 1024];
+        assert_ne!(socket.read(&mut request).await?, 0);
+        action.await?;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 10\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        socket.write_all(response.as_bytes()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_cannot_succeed_after_gateway_reserves_login() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = crate::meta::tests::bot(db.clone(), lb);
+        let ctx = Ctx { received: Instant::now(), discord_id: 103, guild: None, name: "Login test".into() };
+        let id = db.upsert_user(ctx.discord_id, "login-test", "token").await?;
+        let user = db.user(id).await?;
+        let removal = || async {
+            let response = bot.run_embed(&ctx, user.clone(), Cmd::Remove { confirm: true }).await?;
+            assert!(response.description.unwrap().contains("can't be deleted"));
+            assert!(db.user_by_discord(ctx.discord_id).await?.is_some());
+            Ok(())
+        };
+        let interaction: Interaction = serde_json::from_value(serde_json::json!({
+            "id": "1", "application_id": "2", "type": 5, "token": "fixture",
+            "attachment_size_limit": 0, "authorizing_integration_owners": {}, "entitlements": [],
+            "data": {"custom_id": "login", "components": []},
+            "user": {"id": ctx.discord_id.to_string(), "username": "tester", "discriminator": "0"},
+        }))?;
+        let event = Event::InteractionCreate(Box::new(twilight_model::gateway::payload::incoming::InteractionCreate(interaction)));
+        let failed = bot.reserve_login(&event).expect("login owns the account before dispatch");
+        assert!(Bot::acknowledge_login(Some(failed), async { anyhow::bail!("Discord acknowledgement failed") }).await.is_err());
+        let guard = bot.reserve_login(&event).expect("failed acknowledgement released the account");
+        removal().await?;
+        let guard = Bot::acknowledge_login(Some(guard), removal()).await?.expect("login owns the account");
+        let (login, fake) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(bot.login(&ctx, "invalid", "", guard), reply_after(listener, removal(), r#"{"valid":false}"#))
+        }).await?;
+        fake?;
+        assert!(login?.description.unwrap().contains("Invalid token"));
+        bot.run_embed(&ctx, user, Cmd::Remove { confirm: true }).await?;
+        assert!(db.user_by_discord(ctx.discord_id).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_ranking_reads_members_after_artwork() -> Result<()> {
+        use crate::lb::{Listen, TrackMetadata};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let bot = crate::meta::tests::bot(db.clone(), lb);
+        let guild = 104;
+        let ctx = Ctx { received: Instant::now(), discord_id: 104, guild: Some(guild), name: "Ranking Caller".into() };
+        let caller = db.upsert_user(ctx.discord_id, "ranking-caller", "token").await?;
+        let departed = db.upsert_user(105, "ranking-departed", "token").await?;
+        let history = db.intern(&[Listen {
+            listened_at: 100.0,
+            recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: "Ranking Test Artist".into(),
+                track_name: "Ranking Test Track".into(),
+                recording_mbid: Some("e97f805a-ab48-4c52-855e-07049142113d".into()),
+                ..Default::default()
+            },
+        }]).await?;
+        db.store(caller, history.clone(), true).await?;
+        db.store(departed, history, true).await?;
+        db.add_members(guild, &[(104, ctx.name.clone()), (105, "Departed Listener".into())]).await?;
+        let command = || Cmd::Wk {
+            kind: Kind::Track, global: false, query: Some("Ranking Test Artist - Ranking Test Track".into()),
+        };
+        let user = db.user(caller).await?;
+        let stale = tokio::select! {
+            response = bot.run_embed(&ctx, user.clone(), command()) => response?,
+            _ = listener.accept() => panic!("WhoKnows tried to fetch artwork with a stale roster"),
+        };
+        assert_eq!(stale.description, crate::hist::roster_pending().description);
+
+        bot.roster_gate.lock().unwrap().mark_ready(guild);
+        let departure = async {
+            bot.roster_gate.lock().unwrap().enqueue(guild, false);
+            db.remove_member(guild, 105).await?;
+            bot.roster_gate.lock().unwrap().complete(guild);
+            Ok(())
+        };
+        let (ranking, fake) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(bot.run_embed(&ctx, user, command()), reply_after(listener, departure, "{}"))
+        }).await?;
+        fake?;
+        let description = ranking?.description.unwrap();
+        assert!(description.contains("Ranking Caller"));
+        assert!(!description.contains("Departed Listener"));
+        db.delete_user(departed).await?;
+        db.delete_user(caller).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_coalesces_events_and_waits_for_queued_work() {
+        use twilight_model::gateway::payload::incoming::GuildDelete;
+
+        let mut gate = RosterGate::default();
+        gate.mark_ready(42);
+        gate.mark_ready(24);
+        gate.enqueue(42, false);
+        let unavailable = Event::GuildDelete(GuildDelete { id: Id::new(42), unavailable: Some(true) });
+        gate.recover_event(42, &unavailable, Instant::now());
+        let leave = Event::GuildDelete(GuildDelete { id: Id::new(42), unavailable: None });
+        gate.recover_event(42, &leave, Instant::now());
+        gate.mark_ready(42);
+        assert_eq!(gate.ticket(42), None);
+        assert!(gate.ticket(24).is_some());
+        assert!(gate.next_repair(0, 1).is_none());
+        gate.complete(42);
+        assert_eq!(gate.next_repair(0, 1), Some((42, Repair::Leave, true)));
+        assert_eq!(gate.ticket(42), None);
+    }
+
+    #[test]
+    fn recovery_cleans_up_a_departed_installation_before_rejoining() {
+        let mut gate = RosterGate::default();
+        let now = Instant::now();
+        gate.enqueue(42, true);
+        gate.schedule_recovery(42, Repair::Leave, now - Duration::from_secs(1));
+        gate.schedule_recovery(42, Repair::Join("New server".into()), now);
+        // An older removal can still be in the worker queue.
+        gate.schedule_recovery(42, Repair::Leave, now - Duration::from_secs(1));
+        assert!(gate.next_repair(0, 1).is_none());
+        gate.complete(42);
+        let expected = Repair::Join("New server".into());
+        assert_eq!(gate.next_repair(0, 1), Some((42, expected, true)));
+
+        gate.retry(42, Repair::Join("New server".into()), true);
+        gate.mark_ready(42);
+        assert_eq!(gate.ticket(42), None);
+        gate.repairs.get_mut(&42).unwrap().0 = now;
+        assert_eq!(gate.next_repair(0, 1), Some((42, Repair::Join("New server".into()), true)));
+    }
+
+    #[test]
+    fn transient_failure_advances_the_repair_deadline() {
+        let mut gate = RosterGate::default();
+        gate.mark_ready(42);
+        let original_deadline = Instant::now() + Duration::from_secs(120);
+        gate.repairs.insert(42, (original_deadline, Repair::Refresh));
+        gate.retry(42, Repair::Refresh, false);
+        let (due, _) = gate.repairs.get_mut(&42).unwrap();
+        assert!(*due < original_deadline);
+        *due = Instant::now();
+        assert_eq!(gate.ticket(42), None);
+        assert_eq!(gate.next_repair(0, 1), Some((42, Repair::Refresh, false)));
+        gate.mark_ready(42);
+        assert!(gate.ticket(42).is_some());
+    }
+
+    #[test]
+    fn pending_roster_changes_block_reads_and_invalidate_old_tickets() {
+        let mut gate = RosterGate::default();
+        assert_eq!(gate.ticket(42), None);
+        gate.mark_ready(42);
+        gate.mark_ready(24);
+        let old = gate.ticket(42).unwrap();
+        gate.enqueue(42, false);
+        assert_eq!(gate.ticket(42), None);
+        assert!(gate.ticket(24).is_some());
+        gate.complete(42);
+        assert_ne!(gate.ticket(42).unwrap(), old);
+        gate.enqueue(42, true);
+        gate.complete(42);
+        assert_eq!(gate.ticket(42), None);
+    }
+
+    #[test]
+    fn refreshed_roster_rejects_delayed_membership_writes() {
+        let mut state = MemberState::default();
+        let received = Instant::now() - Duration::from_secs(1);
+        state.refreshed.insert(42, Instant::now() - Duration::from_millis(500));
+        assert!(!state.accepts_command(42, 1, received));
+        assert!(state.accepts_command(42, 1, Instant::now()));
+        assert!(state.accepts_command(24, 1, received));
+    }
+
+    #[test]
+    fn roster_refresh_applies_changes_after_all_unique_chunks() {
+        let mut refresh = MemberRefresh {
+            nonce: "test".into(), started: Instant::now(), chunks: Default::default(),
+            members: Default::default(), changes: Default::default(),
+        };
+        assert!(!refresh.complete(1, 2, [(10, "Departing".into())]));
+        refresh.changes.insert(10, None);
+        refresh.changes.insert(11, Some("Renamed".into()));
+        assert!(!refresh.complete(1, 2, [(12, "Duplicate chunk".into())]));
+        assert!(refresh.complete(0, 2, [(11, "Old name".into()), (13, "Present".into())]));
+        assert_eq!(refresh.members, HashMap::from([(11, "Renamed".into()), (13, "Present".into())]));
+    }
 
     #[test]
     fn text_aliases() {

@@ -1278,6 +1278,7 @@ dependencies = [
  "twilight-validate",
  "zip",
  "zstd",
+ "zune-jpeg",
 ]
 
 [[package]]

@@ -178,7 +178,7 @@ impl Bot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use twilight_model::id::Id;
@@ -190,7 +190,7 @@ mod tests {
         Box::leak(s.into_boxed_str())
     }
 
-    fn bot(db: crate::db::Db, lb: crate::lb::Lb) -> Bot {
+    pub(crate) fn bot(db: crate::db::Db, lb: crate::lb::Lb) -> Bot {
         Bot {
             http: Arc::new(twilight_http::Client::new(String::new())),
             app_id: Id::new(1),
@@ -203,6 +203,9 @@ mod tests {
             featured: Default::default(),
             owner: None,
             suggest_cache: Default::default(),
+            members: Default::default(),
+            chart_slots: tokio::sync::Semaphore::new(2),
+            roster_gate: Default::default(),
         }
     }
 

@@ -82,6 +82,9 @@ async fn main() -> Result<()> {
         owner,
         chart_uses: Default::default(),
         suggest_cache: Default::default(),
+        members: Default::default(),
+        chart_slots: tokio::sync::Semaphore::new(2),
+        roster_gate: Default::default(),
     });
 
     let intents = Intents::GUILDS | Intents::GUILD_MEMBERS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
@@ -96,8 +99,13 @@ async fn main() -> Result<()> {
         tasks.spawn(run_shard(shard, bot.clone()));
     }
     tracing::info!(shards = tasks.len(), "running");
-    tokio::signal::ctrl_c().await?;
-    Ok(())
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+        task = tasks.join_next() => {
+            task.context("no Discord gateway shards")???;
+            anyhow::bail!("Discord gateway shard stopped");
+        }
+    }
 }
 
 const DESCRIPTION: &str = "Shows what you're listening to and who in your server listens to the same artist, album or track, from your ListenBrainz history. Start with /login.\n\nOpen source: https://github.com/zoltrons/lbbot";
@@ -115,6 +123,7 @@ async fn presence_loop(senders: Vec<twilight_gateway::MessageSender>, bot: Arc<b
             Err(e) => tracing::warn!(error = ?e, "bad presence"),
         }
         bot.prune_suggestions();
+        bot.prune_member_refreshes().await;
         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
     }
 }
@@ -143,7 +152,7 @@ fn status(text: String) -> Activity {
     }
 }
 
-async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) {
+async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
     let wanted = EventTypeFlags::GUILD_CREATE
         | EventTypeFlags::GUILD_DELETE
         | EventTypeFlags::GUILD_UPDATE
@@ -153,12 +162,51 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) {
         | EventTypeFlags::MEMBER_UPDATE
         | EventTypeFlags::MESSAGE_CREATE
         | EventTypeFlags::INTERACTION_CREATE;
+    let (guild_events, mut ordered) = tokio::sync::mpsc::channel::<(twilight_gateway::Event, std::time::Instant, i64)>(128);
+    let shard_id = shard.id();
+    let worker = tokio::spawn({
+        let bot = bot.clone();
+        let sender = shard.sender();
+        async move {
+            let mut repairs = tokio::time::interval(std::time::Duration::from_secs(1));
+            repairs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    event = ordered.recv() => {
+                        let Some((event, received, guild)) = event else { break };
+                        bot.clone().handle(event, sender.clone(), received, None).await;
+                        bot.roster_gate.lock().unwrap().complete(guild);
+                    }
+                    _ = repairs.tick() => bot.repair_roster(shard_id.number(), shard_id.total(), &sender).await,
+                }
+            }
+        }
+    });
     while let Some(item) = shard.next_event(wanted).await {
+        let received = std::time::Instant::now();
         match item {
+            Ok(event @ (twilight_gateway::Event::MessageCreate(_) | twilight_gateway::Event::InteractionCreate(_))) => {
+                let login_guard = bot.reserve_login(&event);
+                tokio::spawn(bot.clone().handle(event, shard.sender(), received, login_guard));
+            }
             Ok(event) => {
-                tokio::spawn(bot.clone().handle(event, shard.sender()));
+                let Some(guild) = event.guild_id().map(|id| id.get() as i64) else { continue };
+                let mut gate = bot.roster_gate.lock().unwrap();
+                if gate.coalescing(guild) {
+                    gate.recover_event(guild, &event, received);
+                    continue;
+                }
+                let invalidate = matches!(event, twilight_gateway::Event::GuildCreate(_) | twilight_gateway::Event::GuildDelete(_));
+                match guild_events.try_send((event, received, guild)) {
+                    Ok(()) => gate.enqueue(guild, invalidate),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full((event, _, _))) => gate.recover_event(guild, &event, received),
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => anyhow::bail!("Discord membership worker stopped"),
+                }
             }
             Err(e) => tracing::warn!(error = ?e, "gateway error"),
         }
     }
+    drop(guild_events);
+    worker.await.context("ordered guild event worker failed")?;
+    Ok(())
 }

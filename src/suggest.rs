@@ -182,7 +182,7 @@ impl Bot {
         };
         let s = cell
             .get_or_try_init(|| async {
-                let h = self.load(&user).await?;
+                let Some(h) = self.load(&user).await? else { anyhow::bail!("ListenBrainz account changed during autocomplete") };
                 let mut names: [Vec<(String, u32)>; 3] = Default::default();
                 for kind in [Kind::Artist, Kind::Album, Kind::Track] {
                     let top: Vec<(i32, u32)> = stats::top(&h.entries, h.key(kind)).into_iter().take(KEEP).collect();
@@ -190,7 +190,7 @@ impl Bot {
                     let mut found = self.db().names(kind, &ids).await?;
                     names[slot(kind)] = top.iter().filter_map(|(id, n)| Some((found.remove(id)?, *n))).collect();
                 }
-                let total = h.entries.len() as i64 + i64::from(user.count_offset);
+                let total = h.entries.len() as i64 + user.count_offset();
                 anyhow::Ok(Arc::new(Suggestions { names, total, stored: h.entries.len() as i64 }))
             })
             .await?;

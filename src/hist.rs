@@ -131,6 +131,20 @@ pub(crate) fn overview_button(id: &str) -> Option<(i64, i64, usize)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
+const ROSTER_PENDING: &str = "This server's member list is being refreshed. Try again shortly.";
+
+pub(crate) fn roster_pending() -> Embed {
+    reply(ROSTER_PENDING)
+}
+
+pub(crate) fn member_missing() -> Embed {
+    reply("They haven't connected a ListenBrainz account in this server.")
+}
+
+pub(crate) fn account_changed() -> Embed {
+    reply("The linked ListenBrainz account changed. Run the command again.")
+}
+
 pub(crate) fn with_note(mut embed: Embed, note: Option<&str>) -> Embed {
     if let Some(n) = note {
         let footer = embed.footer.take().map_or(n.to_owned(), |f| format!("{}\n{n}", f.text));
@@ -211,7 +225,7 @@ impl Bot {
         if let Err(e) = self.ingest.update(user, Prio::Command).await {
             tracing::warn!(error = ?e, "update during history command failed");
         }
-        let h = self.load(user).await?;
+        let Some(h) = self.load(user).await? else { return Ok(account_changed().into()) };
         let o = opts(arg);
         let out = match cmd {
             Hc::Overview => return self.overview(ctx, &h, h.today(), 0, note).await,
@@ -255,7 +269,7 @@ impl Bot {
                 Err(e) => return Ok(e.into()),
             },
             Hc::Pace => {
-                let total = h.entries.len() as i64 + i64::from(user.count_offset);
+                let total = h.entries.len() as i64 + user.count_offset();
                 let goal = o.number.unwrap_or_else(|| stats::next_goal(total, false));
                 pace_embed("Your pace", &o, total, goal, &h.entries, |_| true)
             }
@@ -349,7 +363,7 @@ impl Bot {
     /// A page turn on an overview: the same days as when it was sent, without fetching new listens.
     pub(crate) async fn overview_turn(&self, ctx: &Ctx, today: i64, page: usize) -> Result<Out> {
         let Some(user) = self.registered(ctx).await? else { return Ok(reply("Your account is gone.").into()) };
-        let h = self.load(&user).await?;
+        let Some(h) = self.load(&user).await? else { return Ok(account_changed().into()) };
         self.overview(ctx, &h, today, page, None).await
     }
 
@@ -373,8 +387,20 @@ impl Bot {
         tags
     }
 
-    pub(crate) async fn load(&self, user: &User) -> Result<Hist> {
-        let entries = self.db().history(user.id).await?;
+    pub(crate) async fn load(&self, user: &User) -> Result<Option<Hist>> {
+        let Some(entries) = self.db().history(user, None).await? else { return Ok(None) };
+        Ok(Some(self.history_stats(user, entries).await?))
+    }
+
+    pub(crate) async fn load_member(&self, guild: i64, user: &User) -> Result<Result<Hist, Embed>> {
+        let Some(entries) = self.roster_read(Some(guild), self.db().history(user, Some(guild))).await? else {
+            return Ok(Err(roster_pending()));
+        };
+        let Some(entries) = entries else { return Ok(Err(member_missing())) };
+        Ok(Ok(self.history_stats(user, entries).await?))
+    }
+
+    async fn history_stats(&self, user: &User, entries: Vec<Entry>) -> Result<Hist> {
         let mut tracks: Vec<i32> = entries.iter().map(|e| e.track).collect();
         tracks.sort_unstable();
         tracks.dedup();
@@ -497,15 +523,17 @@ impl Bot {
     /// Only with members of this server: a mention is just an id, and hidden (`/privacy`) users appear only in their own servers.
     async fn taste(&self, user: &User, mine: &Hist, guild: i64, arg: &str) -> Result<Embed> {
         let Some((id, rest)) = mention(arg) else { return Ok(reply("Mention someone to compare with: `,taste @user`")) };
-        let other = match self.db().user_by_discord(id).await? {
-            Some(o) if self.db().is_member(guild, o.id).await? => o,
-            // The same answer either way, so it doesn't tell whether an outsider has an account.
-            _ => return Ok(reply("They haven't connected a ListenBrainz account in this server.")),
-        };
+        if self.roster_ticket(guild).is_none() {
+            return Ok(roster_pending());
+        }
+        let Some(other) = self.db().user_by_discord(id).await? else { return Ok(member_missing()) };
         if other.id == user.id {
             return Ok(reply("That's you. Mention someone else."));
         }
-        let theirs = self.load(&other).await?;
+        let theirs = match self.load_member(guild, &other).await? {
+            Ok(history) => history,
+            Err(response) => return Ok(response),
+        };
         let (from, label) = since(&opts(rest), None, "all time");
         let count = |h: &Hist| -> (HashMap<i32, i64>, i64) {
             let slice = stats::range(&h.entries, from, i64::MAX);
@@ -526,7 +554,10 @@ impl Bot {
         let mine: HashMap<i32, i64> = stats::top(&h.entries, h.key(Kind::Artist)).into_iter().take(50).map(|(k, n)| (k, i64::from(n))).collect();
         let ids: Vec<i32> = mine.keys().copied().collect();
         let mut others: HashMap<i32, (String, i64, HashMap<i32, i64>)> = HashMap::new();
-        for (uid, name, total, artist, plays) in self.db().member_artist_plays(guild, &ids).await? {
+        let Some(rows) = self.roster_read(Some(guild), self.db().member_artist_plays(guild, &ids)).await? else {
+            return Ok(embed(String::new(), ROSTER_PENDING.into()));
+        };
+        for (uid, name, total, artist, plays) in rows {
             if uid != user.id {
                 others.entry(uid).or_insert_with(|| (name, total, HashMap::new())).2.insert(artist, plays);
             }
@@ -563,9 +594,10 @@ impl Bot {
                 None => unknown += 1,
             }
         }
+        let shown: usize = tiers.iter().map(|names| names.len().min(crate::iceberg::PER_TIER)).sum();
         let (title, label) = (title.to_owned(), label.to_owned());
         let png = tokio::task::spawn_blocking(move || crate::iceberg::render(&title, &label, &tiers)).await??;
-        let mut footer = format!("{what}, deeper = fewer ListenBrainz listeners");
+        let mut footer = format!("{what} · {shown} shown · deeper = fewer ListenBrainz listeners");
         if unknown > 0 {
             footer.push_str(&format!(" · {unknown} not found on ListenBrainz"));
         }

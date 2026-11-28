@@ -338,17 +338,10 @@ pub fn last_milestone(n: i64) -> i64 {
 }
 
 /// Iceberg tiers by ListenBrainz listener count, top of the iceberg first.
-pub const TIERS: [(i64, &str); 6] = [
-    (100_000, "The tip: everybody knows them"),
-    (25_000, "Just below the surface"),
-    (5_000, "Getting deeper"),
-    (1_000, "Deep water"),
-    (200, "The depths"),
-    (0, "The abyss"),
-];
+pub const TIERS: [i64; 6] = [100_000, 25_000, 5_000, 1_000, 200, 0];
 
 pub fn tier(listeners: i64) -> usize {
-    TIERS.iter().position(|(min, _)| listeners >= *min).unwrap_or(TIERS.len() - 1)
+    TIERS.iter().position(|&min| listeners >= min).unwrap_or(TIERS.len() - 1)
 }
 
 /// How much two listeners' artist shares overlap, 0..=1: the sum over artists of the smaller share.

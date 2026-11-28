@@ -11,6 +11,7 @@ const WATER: f32 = 330.0;
 const TIP_TOP: f32 = 168.0;
 const BOTTOM: f32 = 930.0;
 /// Zone names next to `stats::TIERS`, top first.
+pub(crate) const PER_TIER: usize = 6;
 const ZONES: [&str; 6] = ["THE TIP", "SHALLOWS", "TWILIGHT ZONE", "MIDNIGHT ZONE", "THE ABYSS", "THE TRENCH"];
 
 pub fn render(title: &str, label: &str, tiers: &[Vec<String>]) -> Result<Vec<u8>> {
@@ -24,8 +25,8 @@ fn bands(n: usize) -> Vec<(f32, f32)> {
 }
 
 fn threshold(i: usize) -> String {
-    let min = crate::stats::TIERS.get(i).map_or(0, |t| t.0);
-    match (min, crate::stats::TIERS.get(i.wrapping_sub(1)).map(|t| t.0)) {
+    let min = crate::stats::TIERS.get(i).copied().unwrap_or(0);
+    match (min, crate::stats::TIERS.get(i.wrapping_sub(1)).copied()) {
         (0, Some(above)) => format!("UNDER {}", short(above)),
         (m, _) => format!("{}+ LISTENERS", short(m)),
     }
@@ -127,6 +128,8 @@ fn svg(title: &str, label: &str, tiers: &[Vec<String>]) -> String {
         pill_x = W / 2.0 - pill / 2.0,
     ));
     for (i, ((top, bottom), names)) in bands(tiers.len()).into_iter().zip(tiers).enumerate() {
+        let omitted = names.len().saturating_sub(PER_TIER);
+        let caption = if omitted > 0 { format!("{} · +{omitted} more", threshold(i)) } else { threshold(i) };
         if i > 1 {
             s.push_str(&format!(r##"<line x1="16" y1="{top}" x2="{}" y2="{top}" stroke="#ffffff" stroke-opacity="0.18" stroke-dasharray="4 6"/>"##, W - 16.0));
         }
@@ -134,11 +137,11 @@ fn svg(title: &str, label: &str, tiers: &[Vec<String>]) -> String {
             r##"<text x="18" y="{}" font-family="{MONO}, {FALLBACK}" font-size="10.5" letter-spacing="2.5"><tspan fill="#ffffff" fill-opacity="0.85">{}</tspan><tspan fill="#ffffff" fill-opacity="0.45"> · {}</tspan></text>"##,
             top + 20.0,
             ZONES.get(i).unwrap_or(&""),
-            threshold(i)
+            caption
         ));
         let h = bottom - top;
         let rows = [top + h * 0.45, top + h * 0.75];
-        let slots = [(115.0, rows[0]), (525.0, rows[0]), (320.0, rows[0]), (115.0, rows[1]), (525.0, rows[1]), (320.0, rows[1])];
+        let slots: [(f32, f32); PER_TIER] = [(115.0, rows[0]), (525.0, rows[0]), (320.0, rows[0]), (115.0, rows[1]), (525.0, rows[1]), (320.0, rows[1])];
         for (name, (x, y)) in names.iter().zip(slots) {
             s.push_str(&format!(
                 r##"<text x="{x}" y="{y}" text-anchor="middle" font-size="16.5" letter-spacing="-0.2" fill="#ffffff" stroke="#0a1630" stroke-opacity="0.85" stroke-width="4" stroke-linejoin="round" paint-order="stroke">{}</text>"##,
@@ -157,6 +160,15 @@ fn svg(title: &str, label: &str, tiers: &[Vec<String>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tier_reports_hidden_names() {
+        let names = (0..8).map(|i| format!("Artist {i}")).collect();
+        let image = super::svg("Title", "Period", &[names]);
+        assert!(image.contains("+2 more"));
+        assert!(image.contains("Artist 5"));
+        assert!(!image.contains("Artist 6"));
+    }
 
     #[test]
     fn renders_a_png_with_awkward_names() {

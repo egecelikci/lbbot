@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -21,7 +20,7 @@ pub struct Lb {
     http: reqwest::Client,
     base: Url,
     /// Requests left in the current window, and when the window ends.
-    gate: Mutex<(u32, Instant)>,
+    gate: Mutex<Quota>,
     commands_waiting: AtomicUsize,
     /// The operator's own LB token (`LB_TOKEN`), for metadata endpoints that require one. Users' tokens
     /// are only used for their own export.
@@ -201,6 +200,51 @@ pub enum Prio {
     Background,
 }
 
+struct Quota {
+    remaining: Option<u32>,
+    reset: Instant,
+    window: u64,
+    background_probe: bool,
+    extra_probe: bool,
+}
+
+impl Quota {
+    fn reserve(&mut self, now: Instant, prio: Prio) -> Option<u64> {
+        if now >= self.reset {
+            self.window += 1;
+            self.remaining = None;
+            self.background_probe = prio == Prio::Background;
+            self.extra_probe = false;
+            self.reset = now + Duration::from_secs(10);
+            return Some(self.window);
+        }
+        // Allow one command while a background request is still discovering this window.
+        if self.remaining.is_none() && self.background_probe && !self.extra_probe && prio == Prio::Command {
+            self.extra_probe = true;
+            return Some(self.window);
+        }
+        let remaining = self.remaining.as_mut()?;
+        *remaining = remaining.checked_sub(1)?;
+        Some(self.window)
+    }
+
+    fn rate_limited(&mut self, reset: Instant) {
+        self.remaining = Some(0);
+        self.reset = self.reset.max(reset);
+    }
+
+    fn observe(&mut self, window: u64, remaining: u32, reset: Instant) {
+        if window == self.window {
+            self.reset = if self.remaining.is_none() { reset } else { self.reset.max(reset) };
+            // The first response may not account for the other probe yet.
+            self.remaining = Some(match self.remaining {
+                None => remaining.saturating_sub(u32::from(self.extra_probe)),
+                Some(reserved) => reserved.min(remaining),
+            });
+        }
+    }
+}
+
 /// Counts waiting command requests; decremented when the request ends.
 struct Waiting<'a>(&'a AtomicUsize);
 impl Drop for Waiting<'_> {
@@ -222,7 +266,7 @@ impl Lb {
             .build()
             .expect("reqwest client");
         let base = Url::parse(base).expect("valid base url");
-        Self { http, base, gate: Mutex::new((1, Instant::now())), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
+        Self { http, base, gate: Mutex::new(Quota { remaining: None, reset: Instant::now(), window: 0, background_probe: false, extra_probe: false }), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
     }
 
     /// Path segments are encoded one by one: MusicBrainz usernames can contain `/`, `?` and `#`.
@@ -249,50 +293,51 @@ impl Lb {
 
     /// Waits for quota and sends the request; retries on 429 and transient 5xx errors.
     async fn send(&self, req: RequestBuilder, prio: Prio) -> Result<Response> {
-        let _waiting = (prio == Prio::Command).then(|| {
-            self.commands_waiting.fetch_add(1, Ordering::Relaxed);
-            Waiting(&self.commands_waiting)
-        });
         for attempt in 0..5u32 {
-            // The lock is FIFO. When the window is full, waiting happens with the lock released; a background job
-            // that gets its turn while a command is waiting releases the lock and goes to the back.
-            let mut gate = loop {
-                let gate = self.gate.lock().await;
+            let waiting = (prio == Prio::Command).then(|| {
+                self.commands_waiting.fetch_add(1, Ordering::Relaxed);
+                Waiting(&self.commands_waiting)
+            });
+            let window = loop {
+                let mut gate = self.gate.lock().await;
                 if prio == Prio::Background && self.commands_waiting.load(Ordering::Relaxed) > 0 {
                     drop(gate);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                if gate.0 == 0 && Instant::now() < gate.1 {
-                    let until = gate.1;
-                    drop(gate);
-                    tokio::time::sleep_until(until).await;
-                    continue;
+                if let Some(window) = gate.reserve(Instant::now(), prio) {
+                    break window;
                 }
-                break gate;
+                let until = if gate.remaining.is_none() {
+                    gate.reset.min(Instant::now() + Duration::from_millis(50))
+                } else {
+                    gate.reset
+                };
+                drop(gate);
+                tokio::time::sleep_until(until).await;
             };
+            drop(waiting);
             let resp = req.try_clone().context("request not cloneable")?.send().await;
             let resp = match resp {
                 Ok(r) => r,
                 Err(e) if attempt < 4 => {
                     tracing::warn!(error = %e, "listenbrainz request failed, retrying");
-                    drop(gate);
                     tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
                     continue;
                 }
                 Err(e) => return Err(e.into()),
             };
             let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-            let remaining = header("x-ratelimit-remaining").unwrap_or(1);
             let reset_in = header("x-ratelimit-reset-in").unwrap_or(10);
-            *gate = (remaining as u32, Instant::now() + Duration::from_secs(reset_in.max(1)));
+            let reset = Instant::now() + Duration::from_secs(reset_in.max(1));
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                self.gate.lock().await.rate_limited(reset);
+                continue;
+            }
+            let remaining = header("x-ratelimit-remaining").unwrap_or(1).min(u64::from(u32::MAX)) as u32;
+            self.gate.lock().await.observe(window, remaining, reset);
             match resp.status() {
-                StatusCode::TOO_MANY_REQUESTS => {
-                    gate.0 = 0;
-                    continue;
-                }
                 s if s.is_server_error() && attempt < 4 => {
-                    drop(gate);
                     tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
                     continue;
                 }
@@ -340,20 +385,30 @@ impl Lb {
         Ok(featured_candidates(&self.json(req, Prio::Background).await?))
     }
 
-    /// Downloads a JPEG or PNG image (at most 8 MB) and returns it as a `data:` URI, the form Discord takes for
-    /// avatars and resvg for pictures in an SVG.
-    pub async fn image_data_uri(&self, url: &str) -> Result<String> {
-        let resp = self.http.get(url).send().await?.error_for_status()?;
+    /// Downloads and validates a JPEG or PNG within the byte limit before returning a data URI.
+    pub async fn image_data_uri(&self, url: &str, max_bytes: usize) -> Result<String> {
+        let mut resp = self.http.get(url).send().await?.error_for_status()?;
         let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
         if !matches!(kind.as_str(), "image/jpeg" | "image/png") {
             bail!("cover {url} has content-type {kind:?}");
         }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > 8 << 20 {
-            bail!("cover {url} is {} bytes", bytes.len());
+        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+            bail!("cover {url} exceeds {max_bytes} bytes");
         }
-        use base64::Engine;
-        Ok(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if chunk.len() > max_bytes - bytes.len() {
+                bail!("cover {url} exceeds {max_bytes} bytes");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        tokio::task::spawn_blocking(move || {
+            use base64::Engine;
+            if !valid_cover(&kind, &bytes) {
+                bail!("cover is corrupt or has unsupported dimensions");
+            }
+            Ok(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
+        }).await?
     }
 
     /// Returns the owner's username when the token is valid.
@@ -605,7 +660,7 @@ impl Lb {
     }
 
     /// Streams the archive to a file without holding it in memory.
-    pub async fn download_export(&self, token: &str, id: i64, to: &Path) -> Result<()> {
+    pub async fn download_export(&self, token: &str, id: i64, file: &mut tokio::fs::File) -> Result<()> {
         let id = id.to_string();
         let req = self.req(Method::GET, &["1", "export", &id, "download"], Some(token)).timeout(Duration::from_secs(1800));
         let mut resp = self.send(req, Prio::Background).await?;
@@ -613,14 +668,25 @@ impl Lb {
         if !resp.status().is_success() || !kind.starts_with("application/zip") {
             bail!("export download failed: {} ({kind})", resp.status());
         }
-        // The archive holds the user's whole history: readable only by the bot's own account.
-        let mut file = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(to).await?;
         while let Some(chunk) = resp.chunk().await? {
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
         Ok(())
     }
+}
+
+fn valid_cover(kind: &str, bytes: &[u8]) -> bool {
+    const EDGE: u32 = 1200;
+    if kind == "image/jpeg" {
+        let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+            .set_max_width(EDGE as usize).set_max_height(EDGE as usize);
+        return zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(bytes), options).decode().is_ok();
+    }
+    // PNG stores the width and height in the first chunk, before decoded pixels are allocated.
+    let Some(dimensions) = bytes.get(16..24) else { return false };
+    dimensions.as_chunks::<4>().0.iter().all(|&n| (1..=EDGE).contains(&u32::from_be_bytes(n)))
+        && resvg::tiny_skia::Pixmap::decode_png(bytes).is_ok()
 }
 
 /// The `og:image` URL in an HTML page.
@@ -841,7 +907,7 @@ pub(crate) mod tests {
             println!("{range:?}: {} albums, first {:?}", albums.len(), albums.first());
         }
         let albums = lb.featured_albums("rob", Some("all_time")).await.unwrap();
-        let uri = lb.image_data_uri(&albums[0].cover).await.unwrap();
+        let uri = lb.image_data_uri(&albums[0].cover, 8 << 20).await.unwrap();
         assert!(uri.starts_with("data:image/"), "{}", &uri[..40]);
         println!("data uri {} KB", uri.len() / 1024);
     }
@@ -924,6 +990,77 @@ pub(crate) mod tests {
         assert!(lb.listen_count("x", super::Prio::Command).await.is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "error page was retried");
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn quota_reserves_parallel_slots_and_ignores_old_responses() {
+        let now = tokio::time::Instant::now();
+        let limit = now + std::time::Duration::from_secs(1);
+        let mut quota = super::Quota { remaining: None, reset: now, window: 0, background_probe: false, extra_probe: false };
+        let window = quota.reserve(now, super::Prio::Command).unwrap();
+        assert!(quota.reserve(now, super::Prio::Command).is_none());
+        quota.observe(window, 2, limit);
+        assert_eq!(quota.reserve(now, super::Prio::Command), Some(window));
+        assert_eq!(quota.reserve(now, super::Prio::Command), Some(window));
+        quota.observe(window, 2, limit);
+        assert!(quota.reserve(now, super::Prio::Command).is_none());
+        let next = quota.reserve(limit, super::Prio::Command).unwrap();
+        quota.observe(window, 10, limit);
+        assert!(quota.reserve(limit, super::Prio::Command).is_none());
+        quota.observe(next, 1, limit + std::time::Duration::from_secs(1));
+        assert_eq!(quota.reserve(limit, super::Prio::Command), Some(next));
+    }
+
+    #[test]
+    fn late_rate_limit_blocks_the_current_window() {
+        use std::time::Duration;
+        use super::Prio::Command;
+
+        let now = tokio::time::Instant::now();
+        let mut quota = super::Quota { remaining: None, reset: now, window: 0, background_probe: false, extra_probe: false };
+        let old = quota.reserve(now, Command).unwrap();
+        let next = now + Duration::from_secs(10);
+        let current = quota.reserve(next, Command).unwrap();
+        assert_ne!(old, current);
+        quota.observe(current, 20, next + Duration::from_secs(1));
+        let retry_at = next + Duration::from_secs(5);
+        quota.rate_limited(retry_at);
+        quota.observe(current, 25, next + Duration::from_secs(1));
+        assert!(quota.reserve(next + Duration::from_secs(1), Command).is_none());
+        assert!(quota.reserve(retry_at, Command).is_some());
+    }
+
+    #[tokio::test]
+    async fn command_can_pass_a_background_probe_with_slow_headers() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (background_arrived, arrived) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut background, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            let _ = background.read(&mut request).await?;
+            let _ = background_arrived.send(());
+            let (mut command, _) = listener.accept().await?;
+            let _ = command.read(&mut request).await?;
+            let response = format!("HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 27\r\nx-ratelimit-reset-in: 10\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{COUNT}", COUNT.len());
+            command.write_all(response.as_bytes()).await?;
+            background.write_all(response.as_bytes()).await?;
+            anyhow::Ok(())
+        });
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        let foreground = async {
+            arrived.await?;
+            lb.listen_count("command", super::Prio::Command).await
+        };
+        let (background, command) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            async { tokio::join!(lb.listen_count("background", super::Prio::Background), foreground) },
+        ).await?;
+        assert_eq!((background?, command?), (5, 5));
+        server.await??;
+        Ok(())
     }
 
     /// The first answer uses up the quota; the second request must wait until the window ends.

@@ -51,6 +51,7 @@ const SCAN: usize = 200;
 /// MusicBrainz takes 1 request/s and the bot's queue turns away anything more than 2 s ahead, so a chart fetches at most
 /// this many artist photos it hasn't cached; the rest show the artist's most played album until a later chart caches them.
 const NEW_PHOTOS: usize = 3;
+const COVER_BYTES: usize = 512 * 1024;
 /// fmbot's limit: 4 charts per user in 40 s. A filtered 10x10 costs ~15 LB requests of the 30 per 10 s all commands share.
 const PER_WINDOW: u8 = 4;
 const WINDOW: std::time::Duration = std::time::Duration::from_secs(40);
@@ -446,21 +447,30 @@ impl Bot {
             return Ok(with_edit(reply(why)));
         }
         let Some(me) = self.registered(ctx).await? else { return Ok(login_first()) };
+        let Ok(_slot) = self.chart_slots.try_acquire() else {
+            return Ok(with_edit(reply("The bot is drawing other charts. Try again in a bit.")));
+        };
         if !allow(&mut self.chart_uses.lock().unwrap(), ctx.discord_id, std::time::Instant::now()) {
             return Ok(with_edit(reply("That's a lot of charts at once. Try again in a bit.")));
         }
-        let (user, name) = match c.target.filter(|t| *t != ctx.discord_id) {
-            None => (me, ctx.name.clone()),
+        let (user, name, target_guild) = match c.target.filter(|t| *t != ctx.discord_id) {
+            None => (me, ctx.name.clone(), None),
             Some(id) => {
                 // Like `,taste`: only members of this server, since hidden (`/privacy`) users show up only in their own servers.
                 let Some(guild) = ctx.guild else { return Ok(reply("Other people's charts only work in servers.").into()) };
-                match self.db().user_by_discord(id).await? {
-                    Some(u) if self.db().is_member(guild, u.id).await? => {
-                        let name = u.lb_name.clone();
-                        (u, name)
+                if self.roster_ticket(guild).is_none() {
+                    return Ok(with_edit(crate::hist::roster_pending()));
+                }
+                let Some(user) = self.db().user_by_discord(id).await? else {
+                    return Ok(with_edit(crate::hist::member_missing()));
+                };
+                match self.current_member(guild, user.id).await? {
+                    Some(true) => {
+                        let name = user.lb_name.clone();
+                        (user, name, Some(guild))
                     }
-                    // The same answer either way, so it doesn't tell whether an outsider has an account.
-                    _ => return Ok(reply("They haven't connected a ListenBrainz account in this server.").into()),
+                    Some(false) => return Ok(with_edit(crate::hist::member_missing())),
+                    None => return Ok(with_edit(crate::hist::roster_pending())),
                 }
             }
         };
@@ -468,7 +478,15 @@ impl Bot {
         if let Err(e) = self.ingest.update(&user, Prio::Command).await {
             tracing::warn!(error = ?e, "update during chart failed");
         }
-        let h = self.load(&user).await?;
+        let h = if let Some(guild) = target_guild {
+            match self.load_member(guild, &user).await? {
+                Ok(history) => history,
+                Err(response) => return Ok(with_edit(response)),
+            }
+        } else {
+            let Some(history) = self.load(&user).await? else { return Ok(with_edit(crate::hist::account_changed())) };
+            history
+        };
         let from = c.days.map_or(i64::MIN, |d| now() - d * DAY);
         let slice: Vec<Entry> = stats::range(&h.entries, from, i64::MAX)
             .iter()
@@ -492,8 +510,10 @@ impl Bot {
         };
 
         let lb = &self.ingest.lb;
-        let (mut tiles, mut covers, mut mappings) = (Vec::new(), Vec::new(), Vec::new());
-        'scan: for chunk in ranked.chunks(50) {
+        let mut tiles = Vec::new();
+        let mut photo_fetches = NEW_PHOTOS;
+        let px = cell(needed as u32);
+        for chunk in ranked.chunks(50) {
             let names = |k: &i32| {
                 let (track, album) = best[k];
                 let (artist, track) = track_names.get(&track).map_or(("", ""), |(a, t)| (a.as_str(), t.as_str()));
@@ -513,6 +533,7 @@ impl Bot {
                 true => lb.release_groups(&releases.values().filter_map(|r| r["release_group_mbid"].as_str()).collect::<Vec<_>>()).await?,
                 false => HashMap::new(),
             };
+            let mut candidates = Vec::new();
             for ((k, plays), mapping) in chunk.iter().zip(found) {
                 let release = release(&mapping);
                 // The track's page may show another album (the original of a song heard on a compilation). Then only the
@@ -527,21 +548,34 @@ impl Bot {
                     true => group.and_then(cover_url).or_else(|| cover_url(&release)),
                     false => cover_url(&mapping),
                 };
-                if (c.skip || c.rainbow) && cover.is_none() {
-                    continue;
-                }
                 let lines = match c.kind {
                     Kind::Artist => vec![artist_names.get(k).cloned().unwrap_or_default()],
                     Kind::Album => album_names.get(k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
                     Kind::Track => track_names.get(k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
                 };
-                let (_, track, album) = names(k);
-                tiles.push(Tile { lines, plays: *plays, image: None });
-                covers.push(cover);
-                mappings.push((mapping, track.to_owned(), album.map(str::to_owned)));
-                if tiles.len() == needed {
-                    break 'scan;
+                let photo = if c.kind == Kind::Artist {
+                    let (artist, track, album) = names(k);
+                    let cached = cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", &mapping).0);
+                    match cached {
+                        Some(art) => art.cover,
+                        None if photo_fetches > 0 => {
+                            photo_fetches -= 1;
+                            self.art(Kind::Artist, artist, Some(track), album, mapping).await.cover
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                candidates.push((Tile { lines, plays: *plays, image: None }, photo, cover));
+                if !(c.skip || c.rainbow) && candidates.len() == needed - tiles.len() {
+                    break;
                 }
+            }
+            let next = download_tiles(lb, candidates, px, c.skip || c.rainbow, needed - tiles.len()).await;
+            tiles.extend(next);
+            if tiles.len() == needed {
+                break;
             }
         }
         if tiles.len() < needed {
@@ -555,37 +589,6 @@ impl Bot {
                 tiles.len()
             );
             return Ok(with_edit(with_note(reply(text), note)));
-        }
-        if c.kind == Kind::Artist {
-            // Artist photos, as on the cards; until one is cached the artist shows their most played album.
-            let mut fetches = NEW_PHOTOS;
-            for ((tile, cover), (mapping, track, album)) in tiles.iter().zip(&mut covers).zip(mappings) {
-                let artist = &tile.lines[0];
-                let cached = cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", &mapping).0);
-                let art = match cached {
-                    Some(art) => art,
-                    None if fetches > 0 => {
-                        fetches -= 1;
-                        self.art(Kind::Artist, artist, Some(&track), album.as_deref(), mapping).await
-                    }
-                    None => continue,
-                };
-                if art.cover.is_some() {
-                    *cover = art.cover;
-                }
-            }
-        }
-        let px = cell(needed as u32);
-        let images: Vec<Option<String>> = stream::iter(covers)
-            .map(|url| async move {
-                let url = thumb(&url?, px);
-                lb.image_data_uri(&url).await.inspect_err(|e| tracing::debug!(error = ?e, "chart cover failed")).ok()
-            })
-            .buffered(16)
-            .collect()
-            .await;
-        for (tile, image) in tiles.iter_mut().zip(images) {
-            tile.image = image;
         }
         let missing = tiles.iter().filter(|t| t.image.is_none()).count();
         let drawn = c.clone();
@@ -603,7 +606,7 @@ impl Bot {
         }
         settings.extend(c.skip.then(|| format!("{} without an image skipped", capitalized(kind_word(c.kind)))));
         settings.extend(c.rainbow.then(|| "Rainbow sorted".to_owned()));
-        let total = h.entries.len() as i64 + i64::from(user.count_offset);
+        let total = h.entries.len() as i64 + user.count_offset();
         let mut footer = format!("{} has {total} listens", user.lb_name);
         if missing > 0 {
             footer.push_str(&format!(" · {missing} without a cover"));
@@ -627,6 +630,30 @@ impl Bot {
         out.files = vec![Attachment::from_bytes("chart.png".into(), png, 0)];
         Ok(out)
     }
+}
+
+async fn download_tiles(
+    lb: &crate::lb::Lb, candidates: Vec<(Tile, Option<String>, Option<String>)>, px: u32, skip_missing: bool, needed: usize,
+) -> Vec<Tile> {
+    stream::iter(candidates)
+        .map(|(mut tile, photo, cover)| async move {
+            let cover = cover.filter(|url| Some(url) != photo.as_ref());
+            for url in photo.into_iter().chain(cover) {
+                match lb.image_data_uri(&thumb(&url, px), COVER_BYTES).await {
+                    Ok(image) => {
+                        tile.image = Some(image);
+                        break;
+                    }
+                    Err(e) => tracing::debug!(error = ?e, "chart cover failed"),
+                }
+            }
+            tile
+        })
+        .buffered(16)
+        .filter(|tile| std::future::ready(!skip_missing || tile.image.is_some()))
+        .take(needed)
+        .collect()
+        .await
 }
 
 /// Whether the release on a track's page is the album the lookup matched. Both use MusicBrainz's spelling ("…And
@@ -758,6 +785,49 @@ fn hsl([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn image_filter_backfills_failed_oversized_and_corrupt_covers() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let png = resvg::tiny_skia::Pixmap::new(1, 1).unwrap().encode_png()?;
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 1024];
+                let n = socket.read(&mut request).await?;
+                let path = std::str::from_utf8(&request[..n])?.split_whitespace().nth(1).unwrap();
+                let response = match path {
+                    "/missing" => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned(),
+                    "/oversized" => format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n",
+                        super::COVER_BYTES + 1,
+                    ),
+                    "/corrupt" => "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc".to_owned(),
+                    _ => format!("HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", png.len()),
+                };
+                socket.write_all(response.as_bytes()).await?;
+                if path == "/oversized" {
+                    let _ = socket.write_all(&vec![0; super::COVER_BYTES + 1]).await;
+                    let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                } else if path == "/ok" {
+                    socket.write_all(&png).await?;
+                }
+            }
+            anyhow::Ok(())
+        });
+        let lb = crate::lb::Lb::with_base(&base, String::new());
+        let candidates = ["/missing", "/oversized", "/corrupt", "/ok"].into_iter().map(|path| (
+            Tile { lines: vec![path.to_owned()], plays: 1, image: None }, None, Some(format!("{base}{path}")),
+        )).collect();
+        let tiles = download_tiles(&lb, candidates, 250, true, 1).await;
+        assert_eq!(tiles[0].lines, ["/ok"]);
+        assert!(tiles[0].image.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        server.await??;
+        Ok(())
+    }
 
     #[test]
     fn text_options() {
@@ -911,7 +981,7 @@ mod tests {
             let px = cell(side * side);
             let covers: Vec<String> = albums.iter().cycle().take((side * side) as usize).map(|a| thumb(&a.cover, px)).collect();
             let started = std::time::Instant::now();
-            let images: Vec<Option<String>> = stream::iter(covers).map(|u| { let lb = &lb; async move { lb.image_data_uri(&u).await.ok() } }).buffered(16).collect().await;
+            let images: Vec<Option<String>> = stream::iter(covers).map(|u| { let lb = &lb; async move { lb.image_data_uri(&u, super::COVER_BYTES).await.ok() } }).buffered(16).collect().await;
             let fetched = started.elapsed();
             let tiles = albums.iter().cycle().zip(images).map(|(a, image)| Tile { lines: a.label.split(" - ").map(str::to_owned).collect(), plays: 42, image }).collect();
             let (c, _) = parse(Kind::Album, &format!("{name} pc rainbow"));

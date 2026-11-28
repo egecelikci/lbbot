@@ -275,12 +275,14 @@ impl Bot {
             list(&mut rows.iter().rev().take(n))
         );
         if let Some(g) = ctx.guild {
-            let ranking = self.db().member_obscurity(g).await?;
-            if ranking.len() > 1 {
+            let ranking = self.roster_read(Some(g), self.db().member_obscurity(g)).await?;
+            if let Some(ranking) = ranking.as_ref().filter(|rows| rows.len() > 1) {
                 let lines = ranking.iter().take(10).map(|(id, name, s)| {
                     if *id == user.id { format!("**{}: {s}**", escape(name)) } else { format!("{}: {s}", escape(name)) }
                 });
                 desc.push_str(&format!("\n\n**Most underground here**\n{}", numbered(lines)));
+            } else if ranking.is_none() {
+                desc.push_str("\n\nServer rankings are unavailable while the member list is being refreshed.");
             }
         }
         let e = embed("How underground you are".into(), desc);
@@ -288,7 +290,9 @@ impl Bot {
     }
 
     pub(crate) async fn server_iceberg(&self, guild: i64, note: Option<&str>) -> Result<Out> {
-        let top = self.db().server_top_artists(guild, 50).await?;
+        let Some(top) = self.roster_read(Some(guild), self.db().server_top_artists(guild, 50)).await? else {
+            return Ok(crate::hist::roster_pending().into());
+        };
         if top.is_empty() {
             return Ok(reply("No one in this server has listens yet.").into());
         }
