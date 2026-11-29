@@ -1,6 +1,6 @@
 //! fmbot's image charts (`,c` albums, `,ac` artists, `,tc` tracks), ranked from the stored history. Covers come from
-//! ListenBrainz's metadata and the Cover Art Archive; the grid is an SVG rendered to PNG. The Edit button under a
-//! chart opens fmbot's settings form and redraws the chart in place.
+//! ListenBrainz's metadata and the Cover Art Archive; covers are composited onto the canvas and labels are rendered
+//! from SVG to PNG. The Edit button under a chart opens fmbot's settings form and redraws the chart in place.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -151,9 +151,13 @@ fn year(word: &str) -> Option<i64> {
 
 /// fmbot's decades: `80s`, `1980`, `1980s`, `80` (below 30 means the 2000s).
 fn decade(word: &str) -> Option<i64> {
-    let n: i64 = word.trim_end_matches(['s', 'S']).parse().ok()?;
-    let n = (if n < 100 { n + if n < 30 { 2000 } else { 1900 } } else { n }) / 10 * 10;
-    (1900..=this_year()).contains(&n).then_some(n)
+    let digits = word.strip_suffix(['s', 'S']).unwrap_or(word);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    let expanded = if n < 100 { n + if n < 30 { 2000 } else { 1900 } } else { n };
+    (1900..=this_year()).contains(&expanded).then_some(expanded / 10 * 10)
 }
 
 /// fmbot's text options in any order; the words left over name an artist to filter on. `aoty`/`aotd` (which their
@@ -441,7 +445,7 @@ fn period_name(days: Option<i64>) -> String {
     }
 }
 
-/// One square: name lines (the artist, then the album or track), plays and the cover as a `data:` URI.
+/// One square: name lines (the artist, then the album or track), plays and the resized cover image.
 pub(crate) struct Tile {
     pub lines: Vec<String>,
     pub plays: u32,
@@ -461,9 +465,6 @@ impl Bot {
             return Ok(with_edit(reply(why)));
         }
         let Some(me) = self.registered(ctx).await? else { return Ok(login_first()) };
-        let Ok(_slot) = self.chart_slots.try_acquire() else {
-            return Ok(with_edit(reply("The bot is drawing other charts. Try again in a bit.")));
-        };
         if !allow(&mut self.chart_uses.lock().unwrap(), ctx.discord_id, std::time::Instant::now()) {
             return Ok(with_edit(reply("That's a lot of charts at once. Try again in a bit.")));
         }
@@ -637,6 +638,9 @@ impl Bot {
         let fetch_ms = fetch_started.elapsed().as_millis();
         let drawn = c.clone();
         let render_started = Instant::now();
+        let Ok(_render_slot) = self.chart_slots.try_acquire() else {
+            return Ok(with_edit(reply("The bot is drawing other charts. Try again in a bit.")));
+        };
         let png = tokio::task::spawn_blocking(move || render(&drawn, tiles)).await??;
         tracing::debug!(fetch_ms, render_ms = render_started.elapsed().as_millis(), tiles = shown, missing, "chart completed");
 
@@ -871,8 +875,15 @@ struct CoverEntry {
 
 type Cover = Arc<CoverEntry>;
 
-#[derive(Clone, Default)]
-struct CoverCache(Arc<Mutex<HashMap<String, Cover>>>);
+#[derive(Clone)]
+struct CoverCache(Arc<Mutex<HashMap<String, Cover>>>, Arc<tokio::sync::Semaphore>);
+
+impl Default for CoverCache {
+    fn default() -> Self {
+        let decode_slots = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        Self(Default::default(), Arc::new(tokio::sync::Semaphore::new(decode_slots)))
+    }
+}
 
 impl CoverCache {
     async fn get(&self, lb: &crate::lb::Lb, url: String, px: u32) -> CoverResult {
@@ -902,19 +913,21 @@ impl CoverCache {
                 }
                 match lb.image_bytes(&url, COVER_BYTES).await {
                     Ok((kind, bytes)) => {
-                        let cache = self.clone();
-                        let entry = cell.clone();
-                        let url = url.clone();
-                        // Once downloaded, publish from the worker even if the chart stops waiting.
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _guard = guard;
-                            let image = crate::lb::decode_cover(&kind, &bytes)
-                                .map(|image| Arc::new(CoverSource {
-                                    kind, bytes, tile: Mutex::new((px, CoverImage::new(image, px))), resize: Default::default(),
-                                }))
-                                .map_err(crate::lb::ImageFetchError::Invalid);
-                            cache.publish_cover(&url, &entry, image);
-                        }).await;
+                        if let Ok(permit) = self.1.clone().acquire_owned().await {
+                            let cache = self.clone();
+                            let entry = cell.clone();
+                            let url = url.clone();
+                            // Once downloaded, publish from the worker even if the chart stops waiting.
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let (_guard, _permit) = (guard, permit);
+                                let image = crate::lb::decode_cover(&kind, &bytes)
+                                    .map(|image| Arc::new(CoverSource {
+                                        kind, bytes, tile: Mutex::new((px, CoverImage::new(image, px))), resize: Default::default(),
+                                    }))
+                                    .map_err(crate::lb::ImageFetchError::Invalid);
+                                cache.publish_cover(&url, &entry, image);
+                            }).await;
+                        }
                     }
                     Err(error) => self.publish_cover(&url, &cell, Err(error)),
                 }
@@ -937,11 +950,12 @@ impl CoverCache {
             if let Some(tile) = source.prepared_tile(px) {
                 return Ok(tile);
             }
+            let permit = self.1.clone().acquire_owned().await?;
             let source = source.clone();
             let cache = self.clone();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 // The resize and its result survive a caller timing out or canceling.
-                let _guard = guard;
+                let (_guard, _permit) = (guard, permit);
                 let image = crate::lb::decode_cover(&source.kind, &source.bytes)?;
                 let tile = CoverImage::new(image, px);
                 let mut entries = cache.0.lock().unwrap();
@@ -1208,7 +1222,7 @@ fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Vec<u8>> {
         canvas.draw_pixmap(0, 0, cover.pixels.as_ref(), &COVER_PAINT, transform, None);
     }
     paint_labels(c, &tiles, &mut canvas, px)?;
-    encode_chart(canvas)
+    crate::draw::encode_opaque_png(canvas)
 }
 
 fn paint_labels(c: &Chart, tiles: &[Tile], canvas: &mut Pixmap, px: u32) -> Result<()> {
@@ -1235,25 +1249,6 @@ fn paint_labels(c: &Chart, tiles: &[Tile], canvas: &mut Pixmap, px: u32) -> Resu
         }
         Ok(())
     })
-}
-
-fn encode_chart(canvas: Pixmap) -> Result<Vec<u8>> {
-    let (width, height) = (canvas.width(), canvas.height());
-    // The chart background is opaque. Emit RGB without copying or unpremultiplying the canvas.
-    let mut pixels = canvas.take();
-    for i in 1..pixels.len() / 4 {
-        pixels.copy_within(i * 4..i * 4 + 3, i * 3);
-    }
-    pixels.truncate(width as usize * height as usize * 3);
-
-    let mut output = Vec::new();
-    let mut encoder = png::Encoder::new(&mut output, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_compression(png::Compression::Fastest);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&pixels)?;
-    writer.finish()?;
-    Ok(output)
 }
 
 fn svg(c: &Chart, tiles: &[Tile]) -> String {
@@ -1592,7 +1587,7 @@ mod tests {
             let (mut second, _) = listener.accept().await?;
             assert!(second.read(&mut request).await? > 0);
             tokio::time::sleep(COVER_ATTEMPT_LIMIT + Duration::from_millis(150)).await;
-            let png = Pixmap::new(250, 250).unwrap().encode_png()?;
+            let png = crate::draw::encode_opaque_png(Pixmap::new(250, 250).unwrap())?;
             let header = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
             second.write_all(header.as_bytes()).await?;
             second.write_all(&png).await?;
@@ -1651,7 +1646,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await?;
                 assert!(socket.read(&mut [0; 1024]).await? > 0);
-                let png = Pixmap::new(250, 250).unwrap().encode_png()?;
+                let png = crate::draw::encode_opaque_png(Pixmap::new(250, 250).unwrap())?;
                 let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
                 socket.write_all(headers.as_bytes()).await?;
                 socket.write_all(&png).await?;
@@ -1684,7 +1679,7 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?.block_on(async {
             let pixmap = Pixmap::new(250, 250).unwrap();
             let source = Arc::new(CoverSource {
-                kind: "image/png".into(), bytes: pixmap.encode_png()?,
+                kind: "image/png".into(), bytes: crate::draw::encode_opaque_png(pixmap.clone())?,
                 tile: Mutex::new((cell(49), CoverImage::new(pixmap, cell(49)))), resize: Default::default(),
             });
             let url = "http://127.0.0.1:1/cover";
@@ -1731,7 +1726,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await?;
             assert!(socket.read(&mut [0; 1024]).await? > 0);
-            let png = Pixmap::new(250, 250).unwrap().encode_png()?;
+            let png = crate::draw::encode_opaque_png(Pixmap::new(250, 250).unwrap())?;
             let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
             socket.write_all(headers.as_bytes()).await?;
             socket.write_all(&png).await?;
@@ -1757,7 +1752,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {
-            let png = resvg::tiny_skia::Pixmap::new(1, 1).unwrap().encode_png()?;
+            let png = crate::draw::encode_opaque_png(resvg::tiny_skia::Pixmap::new(1, 1).unwrap())?;
             for _ in 0..4 {
                 let (mut socket, _) = listener.accept().await?;
                 let mut request = [0; 1024];
@@ -1822,7 +1817,7 @@ mod tests {
             first.write_all(response).await?;
             let (mut second, _) = listener.accept().await?;
             assert!(second.read(&mut request).await? > 0);
-            let png = swatch(1, 2, 3).encode_png()?;
+            let png = crate::draw::encode_opaque_png(swatch(1, 2, 3))?;
             let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
             second.write_all(headers.as_bytes()).await?;
             second.write_all(&png).await?;
@@ -1884,6 +1879,11 @@ mod tests {
         assert_eq!(size("0x5"), None);
         assert!(parse(Kind::Album, "11x10").0.invalid().is_some(), "over 100 images");
         assert!(parse(Kind::Album, "20x5").0.invalid().is_none());
+        assert_eq!(decade("-50s"), None);
+        assert_eq!(decade("-20"), None);
+        assert_eq!(decade(&format!("{}s", this_year() + 3)), None);
+        assert_eq!(decade("20ss"), None);
+        assert_eq!(decade("20s"), Some(2020));
     }
 
     #[test]
@@ -1909,6 +1909,25 @@ mod tests {
         assert_eq!(from_modal(&modal_id, form("5x4", "90s")).unwrap().1.decade, Some(1990));
         assert!(from_modal(&modal_id, form("big", "")).unwrap().1.invalid().is_some());
         assert!(from_modal(&modal_id, form("3x3", "soon")).unwrap().1.invalid().is_some());
+        assert!(from_modal(&modal_id, form("3x3", "-50s")).unwrap().1.invalid().is_some());
+        let future = Box::leak(format!("{}s", this_year() + 3).into_boxed_str());
+        assert!(from_modal(&modal_id, form("3x3", future)).unwrap().1.invalid().is_some());
+
+        let m = modal(7, &c);
+        assert_eq!(m.data.as_ref().and_then(|d| d.custom_id.as_deref()), Some(modal_id.as_str()));
+        let (slashed, artist, private) = from_slash("albums", &[
+            CommandDataOption { name: "size".into(), value: CommandOptionValue::String("5x4".into()) },
+            CommandDataOption { name: "time-period".into(), value: CommandOptionValue::String("90".into()) },
+            CommandDataOption { name: "titles".into(), value: CommandOptionValue::String("pc".into()) },
+            CommandDataOption { name: "skip".into(), value: CommandOptionValue::Boolean(true) },
+            CommandDataOption { name: "hide-singles".into(), value: CommandOptionValue::Boolean(true) },
+            CommandDataOption { name: "released".into(), value: CommandOptionValue::Integer(2001) },
+            CommandDataOption { name: "artist".into(), value: CommandOptionValue::String("Björk".into()) },
+            CommandDataOption { name: "private".into(), value: CommandOptionValue::Boolean(true) },
+        ]);
+        assert!((slashed.cols, slashed.rows, slashed.days, slashed.plays, slashed.skip, slashed.no_singles, slashed.year)
+            == (5, 4, Some(90), true, true, true, Some(2001)));
+        assert_eq!((artist.as_deref(), private), (Some("Björk"), true));
     }
 
     #[test]
@@ -1995,7 +2014,7 @@ mod tests {
         assert_eq!(order, ["Red", "Blue", "Grey", "No cover"]);
         c.titles = true;
         let png = render(&c, tiles).unwrap();
-        let pixmap = Pixmap::decode_png(&png).unwrap();
+        let pixmap = crate::draw::decode_png(&png, 4096).unwrap();
         assert_eq!(pixmap.pixel(75, 75).unwrap().red(), 230);
         assert_eq!(pixmap.pixel(375, 75).unwrap().blue(), 230);
         assert_eq!(pixmap.pixel(75, 375).unwrap().red(), 128);
@@ -2035,7 +2054,7 @@ mod tests {
         }).collect();
         let png = render(&chart, tiles)?;
         assert!(png.len() < 9 << 20);
-        let pixels = Pixmap::decode_png(&png)?;
+        let pixels = crate::draw::decode_png(&png, 4096)?;
         for row in 0..10 {
             let y = row * px;
             assert_eq!(pixels.pixel(px / 2, y + px / 2).unwrap().red(), [35, 95][row as usize % 2]);

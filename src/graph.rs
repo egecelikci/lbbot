@@ -83,7 +83,7 @@ pub fn bars(head: &Heading, bars: &[(String, u64)]) -> Result<Vec<u8>> {
     }
     let n = bars.len().max(1) as f32;
     let slot = (right - left) / n;
-    let width = (slot * 0.72).max(2.0).min(slot - 2.0);
+    let width = (slot * 0.72).min((slot - 2.0).max(slot * 0.5)).max(1.0);
     let every = bars.len().div_ceil(14).max(1);
     let tallest = bars.iter().enumerate().max_by_key(|(i, b)| (b.1, std::cmp::Reverse(*i))).map(|(i, _)| i);
     for (i, (label, v)) in bars.iter().enumerate() {
@@ -91,7 +91,7 @@ pub fn bars(head: &Heading, bars: &[(String, u64)]) -> Result<Vec<u8>> {
         let (top_y, height) = (y(*v), base - y(*v));
         if *v > 0 {
             // Rounded at the data end only; the base stays square on the axis.
-            let r = 4f32.min(width / 2.0).min(height);
+            let r = 4f32.min(width / 2.0).min(height).max(0.0);
             s.push_str(&format!(
                 r##"<path d="M{x},{base} V{} Q{x},{top_y} {},{top_y} H{} Q{},{top_y} {},{} V{base} Z" fill="{BAR}"/>"##,
                 top_y + r,
@@ -201,6 +201,10 @@ mod tests {
         let png = bars(&head, &years).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert!(bars(&head, &[]).is_ok(), "no bars still draws the frame");
+        assert!(bars(&head, &[("only".into(), 5)]).is_ok());
+        assert!(bars(&head, &[("a".into(), 0), ("b".into(), 0)]).is_ok());
+        let many: Vec<_> = (0..400).map(|i| (i.to_string(), (i % 20 + 1) as u64)).collect();
+        assert_eq!(&bars(&head, &many).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
         let mut grid = [[0u32; 24]; 7];
         for (d, row) in grid.iter_mut().enumerate() {
             for (h, v) in row.iter_mut().enumerate() {

@@ -1941,7 +1941,7 @@ mod tests {
         let footer = out.embed.footer.unwrap().text;
         assert!(footer.contains("showing 49 of 100"));
         assert!(footer.contains("some chart data could not be loaded"));
-        let image = resvg::tiny_skia::Pixmap::decode_png(&out.files[0].file)?;
+        let image = crate::draw::decode_png(&out.files[0].file, 4096)?;
         assert_eq!(image.width() / image.height(), 2);
         Ok(())
     }

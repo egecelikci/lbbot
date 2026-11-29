@@ -1036,12 +1036,7 @@ pub(crate) fn decode_cover(kind: &str, bytes: &[u8]) -> Result<resvg::tiny_skia:
         let size = IntSize::from_wh(info.width.into(), info.height.into()).context("invalid JPEG dimensions")?;
         return Pixmap::from_vec(pixels, size).context("invalid JPEG pixels");
     }
-    // Bound the allocation before decoding PNG pixels.
-    let dimensions = bytes.get(16..24).context("missing PNG dimensions")?;
-    if !dimensions.as_chunks::<4>().0.iter().all(|&n| (1..=EDGE).contains(&u32::from_be_bytes(n))) {
-        bail!("unsupported PNG dimensions");
-    }
-    Ok(Pixmap::decode_png(bytes)?)
+    crate::draw::decode_png(bytes, EDGE)
 }
 
 /// The `og:image` URL in an HTML page.
@@ -1800,5 +1795,23 @@ pub(crate) mod tests {
         assert_eq!(super::title_key("Song (feat. A (B)) (Live)"), "Song (Live)");
         assert_eq!(super::title_key("Song (feat. Clive Davis)"), "Song");
         assert_eq!(super::title_key("Song (with Lil Demon)"), "Song");
+    }
+
+    #[test]
+    fn decode_cover_formats_and_limits() -> anyhow::Result<()> {
+        let mut indexed = Vec::new();
+        let mut enc = png::Encoder::new(&mut indexed, 2, 2);
+        enc.set_color(png::ColorType::Indexed);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_palette(&[10, 20, 30, 40, 50, 60]);
+        let mut w = enc.write_header()?;
+        w.write_image_data(&[0, 1, 1, 0])?;
+        w.finish()?;
+        assert_eq!(super::decode_cover("image/png", &indexed)?.pixel(0, 0).unwrap().red(), 10);
+
+        let mut oversize = Vec::new();
+        png::Encoder::new(&mut oversize, 1201, 1).write_header()?.write_image_data(&vec![0; 1201])?;
+        assert!(super::decode_cover("image/png", &oversize).is_err());
+        Ok(())
     }
 }
