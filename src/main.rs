@@ -103,8 +103,18 @@ async fn main() -> Result<()> {
         tasks.spawn(run_shard(shard, bot.clone()));
     }
     tracing::info!(shards = tasks.len(), "running");
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<Option<()>>();
     tokio::select! {
         signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+        _ = async {
+            #[cfg(unix)]
+            { terminate.recv().await; }
+            #[cfg(not(unix))]
+            let _ = terminate.await;
+        } => Ok(()),
         task = tasks.join_next() => {
             task.context("no Discord gateway shards")???;
             anyhow::bail!("Discord gateway shard stopped");
@@ -242,7 +252,8 @@ async fn run_roster(
 }
 
 async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
-    let wanted = EventTypeFlags::GUILD_CREATE
+    let wanted = EventTypeFlags::READY
+        | EventTypeFlags::GUILD_CREATE
         | EventTypeFlags::GUILD_DELETE
         | EventTypeFlags::GUILD_UPDATE
         | EventTypeFlags::MEMBER_CHUNK
@@ -263,11 +274,30 @@ async fn run_shard(mut shard: Shard, bot: Arc<bot::Bot>) -> Result<()> {
         let Some(item) = item else { break };
         let received = std::time::Instant::now();
         match item {
+            Ok(twilight_gateway::Event::Ready(ready)) => {
+                let live_guilds: std::collections::HashSet<i64> = ready.guilds.iter().map(|g| g.id.get() as i64).collect();
+                let bot = bot.clone();
+                let (shard_number, shard_total) = (shard.id().number(), shard.id().total());
+                tokio::spawn(async move {
+                    bot.reconcile_ready(shard_number, shard_total, &live_guilds).await;
+                });
+            }
             Ok(event @ (twilight_gateway::Event::MessageCreate(_) | twilight_gateway::Event::InteractionCreate(_))) => {
                 let login_guard = bot.reserve_login(&event);
                 tokio::spawn(bot.clone().handle(event, shard.sender(), received, login_guard));
             }
             Ok(event) => {
+                let member_id = match &event {
+                    twilight_gateway::Event::MemberAdd(m) => Some(m.member.user.id.get() as i64),
+                    twilight_gateway::Event::MemberUpdate(m) => Some(m.user.id.get() as i64),
+                    twilight_gateway::Event::MemberRemove(m) => Some(m.user.id.get() as i64),
+                    _ => None,
+                };
+                if let Some(user_id) = member_id
+                    && !bot.db().is_registered(user_id)
+                {
+                    continue;
+                }
                 let Some(guild) = event.guild_id().map(|id| id.get() as i64) else { continue };
                 send_roster_event(&bot, &guild_events, &capacity, event, received, guild)?;
             }

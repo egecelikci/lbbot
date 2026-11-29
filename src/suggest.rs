@@ -74,7 +74,7 @@ fn choice(name: String, value: CommandOptionChoiceValue) -> CommandOptionChoice 
 /// What was typed if it is a number, then `numbers` that start with it.
 fn numbers(numbers: impl IntoIterator<Item = i64>, typed: &str) -> Vec<CommandOptionChoice> {
     let typed = typed.trim().replace([',', '.'], "");
-    let first: Option<i64> = typed.parse().ok().filter(|n| *n >= 1);
+    let first: Option<i64> = typed.parse().ok().filter(|n| (1..=(1i64 << 53) - 1).contains(n));
     let rest = numbers.into_iter().filter(|n| n.to_string().starts_with(&typed) && Some(*n) != first);
     let out: Vec<i64> = first.into_iter().chain(rest).collect();
     out.into_iter().take(MAX).map(|n| choice(format!("{n}"), CommandOptionChoiceValue::Integer(n))).collect()
@@ -173,7 +173,13 @@ impl Bot {
         self.prune_suggestions();
         let cell = {
             let mut cache = self.suggest_cache.lock().unwrap();
-            cache.entry((user.id, user.lb_name.to_lowercase(), kind)).or_insert_with(|| (Instant::now(), Arc::default())).1.clone()
+            let key = (user.id, user.lb_name.to_lowercase(), kind);
+            if !cache.contains_key(&key) && cache.len() >= 512
+                && let Some(oldest) = cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+            cache.entry(key).or_insert_with(|| (Instant::now(), Arc::default())).1.clone()
         };
         let s = cell
             .get_or_try_init(|| async {
@@ -194,6 +200,8 @@ mod tests {
         assert_eq!(goals(1234, false)[..2], [2000, 3000]);
         let picked: Vec<_> = numbers([100, 1000, 2000], "1").into_iter().map(|c| c.value).collect();
         assert_eq!(picked, [1, 100, 1000].map(CommandOptionChoiceValue::Integer));
+        assert!(numbers([], "9007199254740992").is_empty());
+        assert_eq!(numbers([], "9007199254740991").len(), 1);
         let list = vec![("Radiohead".to_owned(), 50), ("Röyksopp".to_owned(), 9), ("x".repeat(120), 1)];
         let found = names(&list, "RÖY");
         assert_eq!(found.len(), 1);

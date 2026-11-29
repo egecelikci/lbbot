@@ -29,6 +29,9 @@ fn footer(e: EmbedBuilder, text: impl Into<String>) -> EmbedBuilder {
 fn year_and_artist(arg: &str, this: i64) -> (Option<i64>, &str) {
     let arg = arg.trim();
     let (first, rest) = arg.split_once(' ').unwrap_or((arg, ""));
+    if first == "0" {
+        return (None, rest.trim());
+    }
     match first.parse::<i64>().ok().filter(|y| (1970..=this).contains(y)) {
         Some(y) => (Some(y), rest.trim()),
         None => (None, arg),

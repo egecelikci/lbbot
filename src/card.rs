@@ -20,16 +20,30 @@ const TEXT: usize = 2000;
 
 pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
     // Discord shows escapes inside link text as they are, so a link's text only loses its square brackets.
-    let link = |t: &str, url: Option<&String>| match url {
-        Some(u) => format!("[{}]({u})", link_text(t)),
-        None => escape(t),
+    let header_line = |prefix: &str, suffix: &str, t: &str, url: Option<&String>| -> String {
+        if let Some(u) = url {
+            let linked = format!("{prefix}[{}]({u}){suffix}", link_text(t));
+            if linked.chars().count() <= TEXT {
+                return linked;
+            }
+        }
+        let plain = format!("{prefix}{}{suffix}", escape(t));
+        if plain.chars().count() <= TEXT {
+            return plain;
+        }
+        let budget = TEXT.saturating_sub(prefix.chars().count() + suffix.chars().count());
+        let mut cut: String = escape(t).chars().take(budget).collect();
+        while cut.ends_with('\\') {
+            cut.pop();
+        }
+        format!("{prefix}{cut}{suffix}")
     };
     let mut header = Vec::new();
     if let Some(a) = &e.author {
-        header.push(format!("-# {}", link(&a.name, a.url.as_ref())));
+        header.push(header_line("-# ", "", &a.name, a.url.as_ref()));
     }
     if let Some(t) = &e.title {
-        header.push(format!("**{}**", link(t, e.url.as_ref())));
+        header.push(header_line("**", "**", t, e.url.as_ref()));
     }
     // Embed footers show no Markdown, so their text is escaped; every line is small.
     let footer = e.footer.as_ref().map(|f| {
@@ -37,7 +51,15 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
     });
     let footer = footer.filter(|f| !f.is_empty());
     let used = header.iter().map(|h| h.chars().count() + 1).sum::<usize>() + footer.as_ref().map_or(0, |f| f.chars().count());
-    let body = chunks(e.description.as_deref().unwrap_or_default(), MESSAGE_TEXT.saturating_sub(used + 2));
+    let titled = e.title.is_some();
+    let header_text = header.join("\n");
+    let first_limit = if !titled && !header.is_empty() {
+        let rem = TEXT.saturating_sub(header_text.chars().count() + 1);
+        if rem > 0 { rem } else { TEXT }
+    } else {
+        TEXT
+    };
+    let body = chunks_with_first(e.description.as_deref().unwrap_or_default(), MESSAGE_TEXT.saturating_sub(used + 2), first_limit);
 
     let mut parts = Vec::new();
     if let Some(img) = &e.image {
@@ -47,17 +69,29 @@ pub(crate) fn card(e: &Embed, rows: &[Component]) -> Vec<Component> {
         }));
     }
     // A title starts a card of its own (WhoKnows, lists); without one, the header and text are one block (np).
-    let titled = e.title.is_some();
     let mut texts: Vec<String> = Vec::new();
     match (titled, header.is_empty()) {
         (_, true) => texts.extend(body),
         (false, false) => {
-            let mut first = body.into_iter();
-            texts.push(format!("{}\n{}", header.join("\n"), first.next().unwrap_or_default()).trim_end().to_owned());
-            texts.extend(first);
+            let mut body_iter = body.into_iter();
+            if let Some(first) = body_iter.next() {
+                if header_text.chars().count() + 1 + first.chars().count() <= TEXT {
+                    texts.push(format!("{header_text}\n{first}").trim_end().to_owned());
+                } else {
+                    texts.push(header_text);
+                    texts.push(first);
+                }
+            } else {
+                texts.push(header_text);
+            }
+            texts.extend(body_iter);
         }
         (true, false) => {
-            texts.push(header.join("\n"));
+            if header_text.chars().count() <= TEXT {
+                texts.push(header_text);
+            } else {
+                texts.extend(header);
+            }
             texts.extend(body);
         }
     }
@@ -113,7 +147,12 @@ fn media(url: &str) -> UnfurledMediaItem {
 
 /// `s` cut to `budget` characters at a line end, in texts of at most `TEXT` characters, split between paragraphs
 /// when possible so a block (a code block, a day of the overview) stays whole.
+#[cfg(test)]
 fn chunks(s: &str, budget: usize) -> Vec<String> {
+    chunks_with_first(s, budget, TEXT)
+}
+
+fn chunks_with_first(s: &str, budget: usize, first_max: usize) -> Vec<String> {
     let mut s = s.trim_end();
     if s.chars().count() > budget {
         let cut = s.char_indices().nth(budget.saturating_sub(1)).map_or(s.len(), |(i, _)| i);
@@ -121,14 +160,24 @@ fn chunks(s: &str, budget: usize) -> Vec<String> {
     }
     let mut out = Vec::new();
     while !s.is_empty() {
-        if s.chars().count() <= TEXT {
-            out.push(s.to_owned());
+        let limit = if out.is_empty() { first_max } else { TEXT }.max(1);
+        if s.chars().count() <= limit {
+            let piece = s.trim_end();
+            if !piece.is_empty() {
+                out.push(piece.to_owned());
+            }
             break;
         }
-        let cut = s.char_indices().nth(TEXT).map_or(s.len(), |(i, _)| i);
+        let cut = s.char_indices().nth(limit).map_or(s.len(), |(i, _)| i);
         let at = s[..cut].rfind("\n\n").or_else(|| s[..cut].rfind('\n')).filter(|&i| i > 0).unwrap_or(cut);
-        out.push(s[..at].trim_end().to_owned());
+        let piece = s[..at].trim_end();
+        if !piece.is_empty() {
+            out.push(piece.to_owned());
+        }
         s = s[at..].trim_start_matches('\n');
+        if piece.is_empty() {
+            s = s.trim_start();
+        }
     }
     out
 }
@@ -295,5 +344,28 @@ pub(crate) mod tests {
         assert!(c.iter().all(|t| t.chars().count() <= TEXT && !t.starts_with('\n')));
         assert_eq!(c.join("\n\n"), text);
         assert!(chunks(&"ab\n".repeat(100), 10).concat().chars().count() <= 10);
+
+        let spaced = format!("{}\nrest", " ".repeat(2005));
+        let clean = chunks(&spaced, 4000);
+        assert!(clean.iter().all(|c| !c.trim().is_empty()));
+        assert_eq!(clean, ["rest"]);
+    }
+
+    #[test]
+    fn card_edges_pass_v2_validation() {
+        let long_author = EmbedBuilder::new()
+            .author(EmbedAuthorBuilder::new("Reader · recent"))
+            .description("x".repeat(2000))
+            .build();
+        let long_link = EmbedBuilder::new()
+            .title("Track")
+            .url(format!("https://musicbrainz.org/search?query={}", "a".repeat(2100)))
+            .description("body")
+            .build();
+        for (name, e) in [("untitled-2000", long_author), ("long-url", long_link)] {
+            let c = card(&e, &[]);
+            twilight_validate::message::components(&c, true).unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert!(all_text(&c[0]) <= MESSAGE_TEXT, "{name}");
+        }
     }
 }

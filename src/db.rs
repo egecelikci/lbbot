@@ -72,7 +72,6 @@ pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
 }
 
 impl Db {
-    #[cfg(test)]
     pub fn is_registered(&self, discord_id: i64) -> bool {
         self.2.read().unwrap().contains(&self.1.id(discord_id))
     }
@@ -893,6 +892,22 @@ impl Db {
         sqlx::query("INSERT INTO guilds (guild_hash, prefix) VALUES ($1, $2) ON CONFLICT (guild_hash) DO UPDATE SET prefix = $2")
             .bind(self.1.id(guild)).bind(prefix).execute(&self.0).await?;
         Ok(())
+    }
+
+    pub async fn featured_current(&self) -> Result<Option<String>> {
+        let name: Option<String> = sqlx::query_scalar("SELECT name FROM app_state WHERE name LIKE 'featured:%' LIMIT 1")
+            .fetch_optional(&self.0).await?;
+        Ok(name.and_then(|s| s.strip_prefix("featured:").map(str::to_owned)))
+    }
+
+    pub async fn set_featured_current(&self, rg: Option<&str>) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("DELETE FROM app_state WHERE name LIKE 'featured:%'").execute(&mut *tx).await?;
+        if let Some(rg) = rg {
+            sqlx::query("INSERT INTO app_state (name) VALUES ($1) ON CONFLICT DO NOTHING")
+                .bind(format!("featured:{rg}")).execute(&mut *tx).await?;
+        }
+        Ok(tx.commit().await?)
     }
 }
 

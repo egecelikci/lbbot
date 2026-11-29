@@ -80,16 +80,17 @@ const COMMAND_MEMBERSHIP_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub(crate) struct MemberState {
-    refreshes: HashMap<i64, MemberRefresh>,
-    departures: HashMap<(i64, i64), Instant>,
-    refreshed: HashMap<i64, Instant>,
+    refresh: Option<MemberRefresh>,
+    departures: HashMap<i64, Instant>,
+    refreshed: Option<Instant>,
+    known: HashMap<i64, String>,
 }
 
 impl MemberState {
-    fn accepts_command(&self, guild: i64, user: i64, received: Instant) -> bool {
+    fn accepts_command(&self, user: i64, received: Instant) -> bool {
         received.elapsed() < COMMAND_MEMBERSHIP_TTL
-            && self.refreshed.get(&guild).is_none_or(|completed| *completed < received)
-            && self.departures.get(&(guild, user)).is_none_or(|left| *left < received)
+            && self.refreshed.is_none_or(|completed| completed < received)
+            && self.departures.get(&user).is_none_or(|left| *left < received)
     }
 }
 
@@ -598,14 +599,15 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                 ("lastlistened", Some("track")) => "llt",
                 _ => name,
             };
-            if name == "artistpace" {
-                // Always "goal artist", untrimmed: goal 0 is "the next round number" (so "50 Cent" stays the artist),
+            if matches!(name, "artistpace" | "growth") {
+                // Always "goal/year artist", untrimmed: 0 is "unset" (so "1975" / "50 Cent" stay the artist),
                 // and an empty artist is what's playing.
-                let goal = data.options.iter().find_map(|o| match (o.name.as_str(), &o.value) {
-                    ("goal", CommandOptionValue::Integer(n)) => Some(*n),
+                let key = if name == "growth" { "year" } else { "goal" };
+                let num = data.options.iter().find_map(|o| match (o.name.as_str(), &o.value) {
+                    (k, CommandOptionValue::Integer(n)) if k == key => Some(*n),
                     _ => None,
                 });
-                return parse_text(alias, &format!("{} {}", goal.unwrap_or(0), string("artist").unwrap_or_default()));
+                return parse_text(alias, &format!("{} {}", num.unwrap_or(0), string("artist").unwrap_or_default()));
             }
             // Rebuilt as the text command's words; taste reads a leading mention.
             let mut words: Vec<String> = Vec::new();
@@ -613,8 +615,6 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                 match (o.name.as_str(), &o.value) {
                     ("user", CommandOptionValue::User(id)) => words.insert(0, format!("<@{id}>")),
                     ("type", _) if matches!(name, "discoverydate" | "lastlistened") => {}
-                    // growth reads a leading year.
-                    ("year", CommandOptionValue::Integer(n)) => words.insert(0, n.to_string()),
                     (_, CommandOptionValue::Integer(n)) => words.push(n.to_string()),
                     (_, CommandOptionValue::String(s)) if !s.trim().is_empty() => words.push(s.trim().to_owned()),
                     _ => {}
@@ -683,7 +683,7 @@ impl Bot {
             Event::GuildCreate(g) => {
                 let id = g.id();
                 self.roster_gate.lock().unwrap().ready.remove(&(id.get() as i64));
-                self.member_state(id.get() as i64).lock_owned().await.refreshes.remove(&(id.get() as i64));
+                self.member_state(id.get() as i64).lock_owned().await.refresh = None;
                 let twilight_model::gateway::payload::incoming::GuildCreate::Available(g) = &*g else {
                     let mut gate = self.roster_gate.lock().unwrap();
                     if !gate.coalescing(id.get() as i64) { gate.repairs.remove(&(id.get() as i64)); }
@@ -701,7 +701,7 @@ impl Bot {
                     if !gate.coalescing(id) { gate.repairs.remove(&id); }
                 }
                 if g.unavailable.unwrap_or(false) {
-                    self.member_state(id).lock_owned().await.refreshes.remove(&id);
+                    self.member_state(id).lock_owned().await.refresh = None;
                     return Ok(());
                 }
                 self.forget_guild(id).await
@@ -713,16 +713,16 @@ impl Bot {
             Event::MemberChunk(c) => {
                 let guild = c.guild_id.get() as i64;
                 let mut state = self.member_state(guild).lock_owned().await;
-                let refreshes = &mut state.refreshes;
-                if let Some(refresh) = refreshes.get_mut(&guild)
+                if let Some(refresh) = state.refresh.as_mut()
                     && c.nonce.as_deref() == Some(refresh.nonce.as_str())
                     && refresh.complete(c.chunk_index, c.chunk_count, c.members.iter().map(|m| {
                         (m.user.id.get() as i64, display_name(&m.user, m.nick.as_deref()))
                     }))
                 {
-                    let refresh = refreshes.remove(&guild).expect("refresh just completed");
+                    let refresh = state.refresh.take().expect("refresh just completed");
                     self.db().replace_members(guild, refresh.members.into_iter().collect()).await?;
-                    state.refreshed.insert(guild, Instant::now());
+                    state.known.clear();
+                    state.refreshed = Some(Instant::now());
                     self.roster_gate.lock().unwrap().mark_ready(guild);
                 }
                 Ok(())
@@ -749,10 +749,10 @@ impl Bot {
 
     pub(crate) async fn repair_roster(&self, guild: i64, repair: Repair, cleanup: bool, sender: &MessageSender) {
         if repair.coalesces() || cleanup {
-            self.member_state(guild).lock_owned().await.refreshes.remove(&guild);
+            self.member_state(guild).lock_owned().await.refresh = None;
         }
         if cleanup && let Err(error) = self.forget_guild(guild).await {
-            tracing::warn!(guild, ?error, "couldn't discard previous server installation");
+            tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't discard previous server installation");
             self.roster_gate.lock().unwrap().retry(guild, repair, true);
             return;
         }
@@ -766,8 +766,30 @@ impl Bot {
             Repair::Refresh | Repair::Overflow => self.refresh_guild(id, sender).await,
         };
         if let Err(error) = result {
-            tracing::warn!(guild, ?error, "couldn't repair server roster");
+            tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't repair server roster");
             self.roster_gate.lock().unwrap().retry(guild, Repair::Refresh, false);
+        }
+    }
+
+    pub(crate) async fn reconcile_ready(&self, shard_number: u32, shard_total: u32, live_guilds: &HashSet<i64>) {
+        let stale: Vec<i64> = {
+            let names = self.guild_names.read().unwrap();
+            names.keys()
+                .copied()
+                .filter(|&g| ((g as u64 >> 22) % u64::from(shard_total)) as u32 == shard_number && !live_guilds.contains(&g))
+                .collect()
+        };
+        for guild in stale {
+            {
+                let mut gate = self.roster_gate.lock().unwrap();
+                gate.ready.remove(&guild);
+                if !gate.coalescing(guild) {
+                    gate.repairs.remove(&guild);
+                }
+            }
+            if let Err(error) = self.forget_guild(guild).await {
+                tracing::warn!(guild = %self.db().1.log_id(guild), ?error, "couldn't discard stale server after READY");
+            }
         }
     }
 
@@ -775,8 +797,9 @@ impl Bot {
         self.guild_names.write().unwrap().remove(&guild);
         self.prefixes.write().unwrap().remove(&guild);
         let mut state = self.member_state(guild).lock_owned().await;
-        state.refreshes.remove(&guild);
-        state.refreshed.insert(guild, Instant::now());
+        state.refresh = None;
+        state.known.clear();
+        state.refreshed = Some(Instant::now());
         self.db().forget_guild(guild).await
     }
 
@@ -784,9 +807,8 @@ impl Bot {
         static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
         let key = guild.get() as i64;
         let mut state = self.member_state(key).lock_owned().await;
-        let refreshes = &mut state.refreshes;
         let timeout = Duration::from_secs(120);
-        if let Some(refresh) = refreshes.get(&key)
+        if let Some(refresh) = &state.refresh
             && refresh.started.elapsed() < timeout
         {
             self.roster_gate.lock().unwrap().repairs.entry(key).or_insert((refresh.started + timeout, Repair::Refresh));
@@ -796,7 +818,7 @@ impl Bot {
         sender.command(&RequestGuildMembers::builder(guild).nonce(&nonce).query("", None))?;
         let started = Instant::now();
         self.roster_gate.lock().unwrap().repairs.entry(key).or_insert((started + timeout, Repair::Refresh));
-        refreshes.insert(key, MemberRefresh {
+        state.refresh = Some(MemberRefresh {
             nonce, started, chunks: HashSet::new(), members: HashMap::new(), changes: HashMap::new(),
         });
         Ok(())
@@ -808,24 +830,40 @@ impl Bot {
                 return true;
             }
             let mut state = cell.try_lock().expect("membership lock has no other owners");
-            state.refreshes.retain(|_, r| r.started.elapsed() < Duration::from_secs(120));
+            if state.refresh.as_ref().is_some_and(|r| r.started.elapsed() >= Duration::from_secs(120)) {
+                state.refresh = None;
+            }
             state.departures.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
-            state.refreshed.retain(|_, t| t.elapsed() < COMMAND_MEMBERSHIP_TTL);
-            !(state.refreshes.is_empty() && state.departures.is_empty() && state.refreshed.is_empty())
+            if state.refreshed.is_some_and(|t| t.elapsed() >= COMMAND_MEMBERSHIP_TTL) {
+                state.refreshed = None;
+            }
+            !(state.refresh.is_none() && state.departures.is_empty() && state.refreshed.is_none() && state.known.is_empty())
         });
     }
 
     async fn member_change(&self, guild: i64, discord_id: i64, name: Option<String>) -> Result<()> {
         let mut state = self.member_state(guild).lock_owned().await;
-        if let Some(refresh) = state.refreshes.get_mut(&guild) {
+        if let Some(refresh) = state.refresh.as_mut() {
             refresh.changes.insert(discord_id, name.clone());
         }
         match name {
-            Some(name) => self.db().add_members(guild, &[(discord_id, name)]).await,
+            Some(name) => {
+                self.db().add_members(guild, &[(discord_id, name.clone())]).await?;
+                state.known.insert(discord_id, name);
+                Ok(())
+            }
             None => {
-                state.departures.insert((guild, discord_id), Instant::now());
+                state.known.remove(&discord_id);
+                state.departures.insert(discord_id, Instant::now());
                 self.db().remove_member(guild, discord_id).await
             }
+        }
+    }
+
+    async fn forget_member_cache(&self, discord_id: i64) {
+        let cells: Vec<_> = self.members.lock().unwrap().values().cloned().collect();
+        for cell in cells {
+            cell.lock().await.known.remove(&discord_id);
         }
     }
 
@@ -853,11 +891,13 @@ impl Bot {
     }
 
     async fn remember_member(&self, ctx: &Ctx, guild: i64) -> Result<()> {
-        let state = self.member_state(guild).lock_owned().await;
+        let mut state = self.member_state(guild).lock_owned().await;
         if self.guild_names.read().unwrap().contains_key(&guild)
-            && state.accepts_command(guild, ctx.discord_id, ctx.received)
+            && state.accepts_command(ctx.discord_id, ctx.received)
+            && state.known.get(&ctx.discord_id) != Some(&ctx.name)
         {
             self.db().add_members(guild, &[(ctx.discord_id, ctx.name.clone())]).await?;
+            state.known.insert(ctx.discord_id, ctx.name.clone());
         }
         Ok(())
     }
@@ -1041,20 +1081,25 @@ impl Bot {
     }
 
     async fn login(&self, ctx: &Ctx, token: &str, interaction_token: &str, guard: crate::ingest::BusyGuard) -> Result<Embed> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
+        }
         let Some(lb_name) = self.ingest.lb.validate_token(token).await? else {
             return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
         };
         let user_id = self.db().upsert_user(ctx.discord_id, &lb_name, token).await?;
         self.forget_suggestions(user_id);
+        self.forget_member_cache(ctx.discord_id).await;
         if let Some(g) = ctx.guild
             && let Err(e) = self.remember_member(ctx, g).await
         {
             tracing::warn!(error = ?e, "couldn't register server membership during login");
         }
         // Each /login downloads the full history once; the token is deleted when that finishes.
-        self.notify_when_indexed(user_id, ctx.discord_id, interaction_token.to_owned(), guard);
+        self.notify_when_indexed(user_id, ctx.discord_id, interaction_token.to_owned(), ctx.received, guard);
         let mut text = format!(
-            "Connected as **{lb_name}**. Your full history is downloading as a ListenBrainz export. Large accounts can take a few minutes. You'll get a message when it's done and your token has been deleted."
+            "Connected as **{}**. Your full history is downloading as a ListenBrainz export. Large accounts can take a few minutes. You'll get a message when it's done and your token has been deleted.",
+            escape(&lb_name),
         );
         if ctx.guild.is_none() {
             // Users who connect in a DM join server lists with their first command there, or via /refreshmembers.
@@ -1065,10 +1110,11 @@ impl Bot {
 
     /// Indexes in the background and tells the user when it's done: as a reply to their /login while Discord
     /// still accepts one (15 minutes), else in a DM. The raw Discord id lives only in this task, never in the database.
-    fn notify_when_indexed(&self, user_id: i32, discord_id: i64, interaction_token: String, guard: crate::ingest::BusyGuard) {
+    fn notify_when_indexed(
+        &self, user_id: i32, discord_id: i64, interaction_token: String, received: Instant, guard: crate::ingest::BusyGuard,
+    ) {
         let (ingest, http, app_id) = (self.ingest.clone(), self.http.clone(), self.app_id);
         tokio::spawn(async move {
-            let started = std::time::Instant::now();
             let text = match ingest.index_now(user_id, guard).await {
                 Ok(Some(n)) => format!(
                     "Your history is downloaded: **{n}** listens. Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
@@ -1076,17 +1122,17 @@ impl Bot {
                 Ok(None) => return,
                 Err(_) => "Your history import could not be verified or completed. Use `,update` to retry. Your encrypted token is still stored for the retry. Use `/remove` to delete your account data.".to_owned(),
             };
-            let sent = if started.elapsed() < std::time::Duration::from_secs(14 * 60) {
-                let client = http.interaction(app_id);
-                let card = card(&reply(text), &[]);
-                client.create_followup(&interaction_token).flags(MessageFlags::EPHEMERAL | V2).components(&card).await.map(drop).map_err(anyhow::Error::from)
-            } else {
-                async {
-                    let channel = http.create_private_channel(Id::new(discord_id as u64)).await?.model().await?;
-                    http.create_message(channel.id).flags(V2).components(&card(&reply(text), &[])).await?;
-                    anyhow::Ok(())
+            let card = card(&reply(text), &[]);
+            let sent = if received.elapsed() < std::time::Duration::from_secs(14 * 60) {
+                match http.interaction(app_id).create_followup(&interaction_token).flags(MessageFlags::EPHEMERAL | V2).components(&card).await {
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        tracing::warn!(user_id, ?error, "login followup failed, falling back to DM");
+                        dm_card(&http, discord_id, &card).await
+                    }
                 }
-                .await
+            } else {
+                dm_card(&http, discord_id, &card).await
             };
             if let Err(e) = sent {
                 tracing::warn!(user_id, error = ?e, "couldn't tell the user their index finished");
@@ -1117,7 +1163,11 @@ impl Bot {
                 self.chart(ctx, &chart).await
             }
             Cmd::Help => Ok(reply(HELP).into()),
-            Cmd::Prefix(Some(p)) => Ok(self.set_prefix(ctx, &p).await?.into()),
+            Cmd::Prefix(p) => Ok(self.set_prefix(ctx, p.as_deref().unwrap_or_default()).await?.into()),
+            Cmd::Remove { confirm: true } => match self.db().user_by_discord(ctx.discord_id).await? {
+                Some(user) => Ok(self.run_embed(ctx, user, Cmd::Remove { confirm: true }).await?.into()),
+                None => Ok(login_first()),
+            },
             cmd => match self.registered(ctx).await? {
                 Some(user) => Ok(self.run_embed(ctx, user, cmd).await?.into()),
                 None => Ok(login_first()),
@@ -1136,8 +1186,8 @@ impl Bot {
 
     async fn set_prefix(&self, ctx: &Ctx, p: &str) -> Result<Embed> {
         let Some(g) = ctx.guild else { return Ok(reply("This command only works in servers.")) };
-        if p.chars().count() > 5 || p.contains('`') {
-            return Ok(reply("The prefix must be at most 5 characters and can't contain `."));
+        if p.is_empty() || p.chars().count() > 5 || p.contains('`') {
+            return Ok(reply("The prefix must be 1 to 5 characters and can't contain `."));
         }
         self.db().set_prefix(g, p).await?;
         self.prefixes.write().unwrap().insert(g, p.to_owned());
@@ -1283,6 +1333,7 @@ impl Bot {
                 };
                 self.db().delete_user(user.id).await?;
                 self.forget_suggestions(user.id);
+                self.forget_member_cache(ctx.discord_id).await;
                 Ok(reply("Your account and all your data were deleted."))
             }
             Cmd::Login | Cmd::Help | Cmd::Prefix(_) | Cmd::RefreshMembers | Cmd::FeaturedBlock | Cmd::Hist { .. } | Cmd::Chart { .. } => {
@@ -1518,22 +1569,23 @@ impl Bot {
                 // If the name is spelled differently (Deluxe etc.) the search is empty; the playing track's cover is still this album's.
                 // Without a playing track (typed query) don't cache an empty result, or it blocks the listener's cover all day.
                 let searched = lb.mb_search("release-group", &q).await;
+                let cover = crate::lb::cover_url(&mapping);
                 // If MusicBrainz is down, carry on with the playing track's cover; an incomplete result isn't cached.
-                let complete = searched.is_ok() && !mapping.is_null();
+                let complete = searched.is_ok() && cover.is_some();
                 let Some(rg) = searched.inspect_err(|e| tracing::warn!(error = ?e, "musicbrainz album failed")).ok().flatten() else {
                     let url = mapping["release_group_mbid"].as_str().map(|m| crate::lb::page_url("album", m));
-                    return Ok((Art { cover: crate::lb::cover_url(&mapping), tags: None, url }, complete));
+                    return Ok((Art { cover, tags: None, url }, complete));
                 };
                 // If the playing track is from this album its mapping's cover surely exists; otherwise the release-group front cover.
                 let same = rg["id"].as_str().is_some_and(|id| mapping["release_group_mbid"].as_str() == Some(id));
-                let cover = same.then(|| crate::lb::cover_url(&mapping)).flatten().or_else(|| {
+                let cover = same.then_some(cover).flatten().or_else(|| {
                     rg["id"].as_str().map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"))
                 });
                 let url = rg["id"].as_str().map(|m| crate::lb::page_url("album", m));
                 (Art { cover, tags: crate::lb::tags(&rg), url }, true)
             }
             Kind::Track => {
-                if mapping.get("recording_mbid").is_none() {
+                if mapping["recording_mbid"].as_str().is_none() {
                     let Some(t) = track else { return Ok((Art::default(), true)) };
                     mapping = match self.stored_track_mbid(artist, t).await {
                         Some(m) => serde_json::json!({ "recording_mbid": m }),
@@ -1576,15 +1628,26 @@ pub(crate) fn cache_get<K: Eq + std::hash::Hash, V: Clone>(cache: &HashMap<K, (s
     cache.get(key).filter(|(at, _)| at.elapsed() < ART_TTL).map(|(_, art)| art.clone())
 }
 
-pub(crate) fn cache_put<K: Eq + std::hash::Hash, V>(cache: &mut HashMap<K, (std::time::Instant, V)>, key: K, art: V, at: std::time::Instant) {
-    if cache.len() >= ART_CACHE_MAX {
+pub(crate) fn cache_put<K: Eq + std::hash::Hash + Clone, V>(
+    cache: &mut HashMap<K, (std::time::Instant, V)>, key: K, art: V, at: std::time::Instant,
+) {
+    if !cache.contains_key(&key) && cache.len() >= ART_CACHE_MAX {
         cache.retain(|_, (at, _)| at.elapsed() < ART_TTL);
         if cache.len() >= ART_CACHE_MAX {
-            // shortcut: clears everything when full; switch to an LRU if the hit rate looks low.
-            cache.clear();
+            let mut oldest: Vec<_> = cache.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
+            oldest.sort_unstable_by_key(|(at, _)| *at);
+            for (_, k) in oldest.into_iter().take((ART_CACHE_MAX / 4).max(1)) {
+                cache.remove(&k);
+            }
         }
     }
     cache.insert(key, (at, art));
+}
+
+async fn dm_card(http: &Client, discord_id: i64, components: &[Component]) -> Result<()> {
+    let channel = http.create_private_channel(Id::new(discord_id as u64)).await?.model().await?;
+    http.create_message(channel.id).flags(V2).components(components).await?;
+    Ok(())
 }
 
 /// Uses the cover as the thumbnail and the page link as the title link (a card without a title shows no link).
@@ -2077,10 +2140,13 @@ mod tests {
     fn refreshed_roster_rejects_delayed_membership_writes() {
         let mut state = MemberState::default();
         let received = Instant::now() - Duration::from_secs(1);
-        state.refreshed.insert(42, Instant::now() - Duration::from_millis(500));
-        assert!(!state.accepts_command(42, 1, received));
-        assert!(state.accepts_command(42, 1, Instant::now()));
-        assert!(state.accepts_command(24, 1, received));
+        state.refreshed = Some(Instant::now() - Duration::from_millis(500));
+        assert!(!state.accepts_command(1, received));
+        assert!(state.accepts_command(1, Instant::now()));
+        let mut departed = MemberState::default();
+        departed.departures.insert(1, Instant::now() - Duration::from_millis(500));
+        assert!(!departed.accepts_command(1, received));
+        assert!(departed.accepts_command(2, received));
     }
 
     #[test]
@@ -2138,6 +2204,9 @@ mod tests {
         assert_eq!(hist(data("artistpace", vec![("artist", s("50 Cent"))])), "0 50 Cent");
         assert_eq!(hist(data("artistpace", vec![("goal", CommandOptionValue::Integer(500))])), "500 ");
         assert_eq!(hist(data("growth", vec![("artist", s("Radiohead")), ("year", CommandOptionValue::Integer(2025))])), "2025 Radiohead");
+        assert_eq!(hist(data("growth", vec![("artist", s("1975"))])), "0 1975");
+        assert_eq!(hist(data("growth", vec![("artist", s("2020 Vision"))])), "0 2020 Vision");
+        assert_eq!(parse_slash(&data("prefix", vec![("prefix", s("   "))])), Some(Cmd::Prefix(None)));
         assert_eq!(hist(data("discoveries", vec![("time-period", s("year")), ("type", s("album"))])), "year album");
         assert_eq!(hist(data("taste", vec![("user", CommandOptionValue::User(Id::new(5))), ("time-period", s("all"))])), "<@5> all");
         assert_eq!(parse_slash(&data("lastlistened", vec![("type", s("artist")), ("query", s("Björk"))])),
@@ -2191,9 +2260,13 @@ mod tests {
         cache_put(&mut c, key(ART_CACHE_MAX), art.clone(), now);
         assert_eq!(c.len(), ART_CACHE_MAX);
         assert!(!c.contains_key(&key(0)) && c.contains_key(&key(1)));
-        // When full of fresh entries, it is cleared.
-        cache_put(&mut c, key(ART_CACHE_MAX + 1), art.clone(), now);
-        assert_eq!(c.len(), 1);
+        // When full of fresh entries, it evicts the oldest quarter rather than wiping the cache.
+        let newer = now + std::time::Duration::from_secs(1);
+        cache_put(&mut c, key(ART_CACHE_MAX - 1), art.clone(), newer);
+        cache_put(&mut c, key(ART_CACHE_MAX + 1), art.clone(), newer);
+        assert!(c.len() <= ART_CACHE_MAX && c.len() >= ART_CACHE_MAX * 3 / 4);
+        assert!(c.contains_key(&key(ART_CACHE_MAX - 1)));
+        assert!(c.contains_key(&key(ART_CACHE_MAX + 1)));
     }
 
     #[test]
@@ -2259,6 +2332,7 @@ mod tests {
     #[tokio::test]
     async fn dm_text_commands_reply_appropriately() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let bot = crate::meta::tests::bot(db, crate::lb::Lb::new(String::new()));
         let dm = Ctx { received: Instant::now(), discord_id: 410, guild: None, name: "DM user".into() };
@@ -2269,6 +2343,24 @@ mod tests {
         assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::Prefix(None)).await.embed.description.unwrap().contains("Use `/prefix`"));
         assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("only works in servers"));
         assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("Use `/refreshmembers`"));
+
+        let empty_prefix = bot.run(&server, Cmd::Prefix(None)).await.unwrap().embed.description.unwrap();
+        assert!(empty_prefix.contains("1 to 5"));
+        let bad_login = bot.login(&dm, "not\nvalid", "tok", bot.ingest.claim(999).unwrap()).await.unwrap().description.unwrap();
+        assert!(bad_login.contains("Invalid token"));
+
+        let registered_dm = Ctx { received: Instant::now(), discord_id: 912, guild: None, name: "DM user".into() };
+        let u = bot.db().upsert_user(registered_dm.discord_id, "dm-rejection-user", "tok").await?;
+        for cmd in [
+            Cmd::Wk { kind: Kind::Artist, global: false, query: None },
+            Cmd::Hist { cmd: Hc::Taste, kind: Kind::Artist, arg: String::new() },
+            Cmd::Hist { cmd: Hc::Affinity, kind: Kind::Artist, arg: String::new() },
+            Cmd::Hist { cmd: Hc::ServerIceberg, kind: Kind::Artist, arg: String::new() },
+        ] {
+            let reply = bot.run_text(&registered_dm, DEFAULT_PREFIX, cmd).await.embed.description.unwrap();
+            assert!(reply.contains("only work") || reply.contains("only compares") || reply.contains("only lists"), "{reply}");
+        }
+        bot.db().delete_user(u).await?;
         Ok(())
     }
 }
