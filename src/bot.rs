@@ -63,6 +63,18 @@ pub struct Bot {
     pub chart_cache: crate::chart::ChartCache,
     pub chart_slots: tokio::sync::Semaphore,
     pub roster_gate: std::sync::Mutex<RosterGate>,
+    pub index_notifications: Arc<std::sync::Mutex<HashSet<i64>>>,
+}
+
+struct IndexNotification {
+    pending: Arc<std::sync::Mutex<HashSet<i64>>>,
+    discord_hash: i64,
+}
+
+impl Drop for IndexNotification {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.discord_hash);
+    }
 }
 
 /// (artist, album or track name, (playing track name, its mapping))
@@ -644,6 +656,12 @@ impl Bot {
         &self.ingest.db
     }
 
+    fn reserve_index_notification(&self, discord_hash: i64) -> Option<IndexNotification> {
+        self.index_notifications.lock().unwrap().insert(discord_hash).then(|| IndexNotification {
+            pending: self.index_notifications.clone(), discord_hash,
+        })
+    }
+
     pub(crate) fn reserve_login(&self, event: &Event) -> Option<crate::ingest::BusyGuard> {
         let Event::InteractionCreate(interaction) = event else { return None };
         let Some(InteractionData::ModalSubmit(data)) = &interaction.data else { return None };
@@ -1041,6 +1059,9 @@ impl Bot {
     }
 
     async fn login(&self, ctx: &Ctx, token: &str, interaction_token: &str, guard: crate::ingest::BusyGuard) -> Result<Embed> {
+        let Some(notification) = self.reserve_index_notification(self.db().1.id(ctx.discord_id)) else {
+            return Ok(reply("Your previous import notification is still pending. Try `/login` again shortly."));
+        };
         let Some(lb_name) = self.ingest.lb.validate_token(token).await? else {
             return Ok(reply(format!("Invalid token. Paste the **User token** from {SETTINGS}.")));
         };
@@ -1052,7 +1073,7 @@ impl Bot {
             tracing::warn!(error = ?e, "couldn't register server membership during login");
         }
         // Each /login downloads the full history once; the token is deleted when that finishes.
-        self.notify_when_indexed(user_id, ctx.discord_id, interaction_token.to_owned(), guard);
+        self.notify_when_indexed(user_id, ctx.discord_id, Some(interaction_token.to_owned()), Some(guard), notification);
         let mut text = format!(
             "Connected as **{lb_name}**. Your full history is downloading as a ListenBrainz export. Large accounts can take a few minutes. You'll get a message when it's done and your token has been deleted."
         );
@@ -1064,22 +1085,28 @@ impl Bot {
     }
 
     /// Indexes in the background and tells the user when it's done: as a reply to their /login while Discord
-    /// still accepts one (15 minutes), else in a DM. The raw Discord id lives only in this task, never in the database.
-    fn notify_when_indexed(&self, user_id: i32, discord_id: i64, interaction_token: String, guard: crate::ingest::BusyGuard) {
+    /// still accepts one (15 minutes), else in a DM. Updates without an interaction token also use a DM.
+    /// The raw Discord id lives only in this task, never in the database.
+    fn notify_when_indexed(&self, user_id: i32, discord_id: i64, interaction_token: Option<String>, guard: Option<crate::ingest::BusyGuard>, notification: IndexNotification) {
         let (ingest, http, app_id) = (self.ingest.clone(), self.http.clone(), self.app_id);
         tokio::spawn(async move {
+            let _notification = notification;
             let started = std::time::Instant::now();
-            let text = match ingest.index_now(user_id, guard).await {
+            let result = match guard {
+                Some(guard) => ingest.index_now(user_id, guard).await,
+                None => ingest.wait_for_index(user_id).await,
+            };
+            let text = match result {
                 Ok(Some(n)) => format!(
                     "Your history is downloaded: **{n}** listens. Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
                 ),
                 Ok(None) => return,
                 Err(_) => "Your history import could not be verified or completed. Use `,update` to retry. Your encrypted token is still stored for the retry. Use `/remove` to delete your account data.".to_owned(),
             };
-            let sent = if started.elapsed() < std::time::Duration::from_secs(14 * 60) {
+            let sent = if let Some(token) = interaction_token.filter(|_| started.elapsed() < std::time::Duration::from_secs(14 * 60)) {
                 let client = http.interaction(app_id);
                 let card = card(&reply(text), &[]);
-                client.create_followup(&interaction_token).flags(MessageFlags::EPHEMERAL | V2).components(&card).await.map(drop).map_err(anyhow::Error::from)
+                client.create_followup(&token).flags(MessageFlags::EPHEMERAL | V2).components(&card).await.map(drop).map_err(anyhow::Error::from)
             } else {
                 async {
                     let channel = http.create_private_channel(Id::new(discord_id as u64)).await?.model().await?;
@@ -1170,16 +1197,25 @@ impl Bot {
                 }
             },
             Cmd::Update => {
-                if self.ingest.is_busy(user.discord_hash) {
-                    return Ok(reply("Your history is downloading now. It will be up to date when it finishes."));
-                }
                 if !user.indexed {
                     // The previous index stopped on an error; its token is kept until an index finishes.
                     if user.lb_token.is_none() {
                         return Ok(reply("Run `/login` again to download your history."));
                     }
-                    self.ingest.spawn_index(user.id);
-                    return Ok(reply("Restarted the download of your history."));
+                    let Some(notification) = self.reserve_index_notification(user.discord_hash) else {
+                        return Ok(reply("A completion notification for your history import is already scheduled."));
+                    };
+                    let guard = self.ingest.claim(user.discord_hash);
+                    let restarted = guard.is_some();
+                    self.notify_when_indexed(user.id, ctx.discord_id, None, guard, notification);
+                    return Ok(reply(if restarted {
+                        "Restarted the download of your history. You'll get a DM when it finishes."
+                    } else {
+                        "Your history is downloading now. You'll get a DM when it finishes."
+                    }));
+                }
+                if self.ingest.is_busy(user.discord_hash) {
+                    return Ok(reply("Your history is downloading now. It will be up to date when it finishes."));
                 }
                 Ok(match self.ingest.sync(&user).await? {
                     (n, crate::ingest::SyncStatus::DifferentCount) => reply(format!(
@@ -1683,6 +1719,146 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn update_during_login_keeps_the_original_notification() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let lb = crate::lb::Lb::with_base(&format!("http://{address}"), String::new());
+        let mut bot = crate::meta::tests::bot(db.clone(), lb);
+        bot.http = Arc::new(Client::builder().proxy(address, true).ratelimiter(None).build());
+        let (release, mut released) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            for (path, status, body) in [
+                ("GET /1/validate-token ", "200 OK", r#"{"valid":true,"user_name":"login-notification"}"#),
+                ("GET /1/export/list ", "401 Unauthorized", r#"{"error":"export unavailable"}"#),
+                ("POST /api/v10/webhooks/1/login-token?with_components=true ", "200 OK", "{}"),
+            ] {
+                if path.contains("export/list") { (&mut released).await?; }
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).await?;
+                assert!(request[..n].starts_with(path.as_bytes()), "unexpected request: {}", String::from_utf8_lossy(&request[..n]));
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await?;
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "duplicate notification request");
+            anyhow::Ok(())
+        });
+        let ctx = Ctx { received: Instant::now(), discord_id: 9142, guild: None, name: "Login caller".into() };
+        let guard = bot.ingest.claim(db.1.id(ctx.discord_id)).unwrap();
+        let out = bot.login(&ctx, "token", "login-token", guard).await?;
+        assert!(out.description.unwrap().contains("Connected as"));
+        let user = db.user_by_discord(ctx.discord_id).await?.unwrap();
+        for _ in 0..3 {
+            let out = bot.run_embed(&ctx, user.clone(), Cmd::Update).await?;
+            assert!(out.description.unwrap().contains("already scheduled"));
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        assert!(bot.index_notifications.lock().unwrap().is_empty());
+        db.delete_user(user.id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_import_notifies_the_caller_on_success_and_failure() -> Result<()> {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        for (success, already_running, delivery_allowed) in [(true, false, true), (false, false, true), (true, true, true), (false, true, true), (true, false, false)] {
+            let id = db.upsert_user(9140, "update-notification", "token").await?;
+            db.set_export_id(id, Some(42)).await?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?.to_string();
+            let lb = crate::lb::Lb::with_base(&format!("http://{address}"), String::new());
+            let mut bot = crate::meta::tests::bot(db.clone(), lb);
+            bot.http = Arc::new(Client::builder().proxy(address, true).ratelimiter(None).build());
+            let (release, released) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                released.await?;
+                let status = if success { "completed" } else { "failed" };
+                let mut replies = vec![("GET /1/export/42 ", "application/json",
+                    format!(r#"{{"export_id":42,"status":"{status}"}}"#).into_bytes())];
+                if success {
+                    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+                    zip.start_file("listens/2024/1.jsonl", zip::write::SimpleFileOptions::default())?;
+                    writeln!(zip, r#"{{"listened_at":100,"track_metadata":{{"artist_name":"A","track_name":"T"}}}}"#)?;
+                    replies.extend([
+                        ("GET /1/export/42/download ", "application/zip", zip.finish()?.into_inner()),
+                        ("GET /1/user/update-notification/listen-count ", "application/json", br#"{"payload":{"count":1}}"#.to_vec()),
+                        ("GET /1/user/update-notification/listens?count=1000&min_ts=99 ", "application/json", br#"{"payload":{"listens":[]}}"#.to_vec()),
+                        ("GET /1/user/update-notification/listen-count ", "application/json", br#"{"payload":{"count":1}}"#.to_vec()),
+                    ]);
+                }
+                replies.extend([
+                    ("POST /api/v10/users/@me/channels ", "application/json", br#"{"id":"9141","type":1}"#.to_vec()),
+                    ("POST /api/v10/channels/9141/messages ", "application/json", b"{}".to_vec()),
+                ]);
+                for (path, mime, body) in replies {
+                    let (mut socket, _) = listener.accept().await?;
+                    let mut request = Vec::new();
+                    loop {
+                        let mut buffer = [0; 4096];
+                        let n = socket.read(&mut buffer).await?;
+                        anyhow::ensure!(n > 0, "request closed early");
+                        request.extend_from_slice(&buffer[..n]);
+                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&request[..end]);
+                            let length = headers.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                            if request.len() >= end + 4 + length { break; }
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    assert!(request.starts_with(path), "unexpected request: {request}");
+                    if path.contains("users/@me") {
+                        assert!(request.contains(r#""recipient_id":"9140""#));
+                    } else if path.contains("/messages") {
+                        assert!(request.contains(if success { "Your history is downloaded" } else { "could not be verified or completed" }));
+                    }
+                    let status = if !delivery_allowed && path.contains("/messages") { "403 Forbidden" } else { "200 OK" };
+                    let header = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n", body.len());
+                    socket.write_all(header.as_bytes()).await?;
+                    socket.write_all(&body).await?;
+                }
+                assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "duplicate notification request");
+                anyhow::Ok(())
+            });
+            let ctx = Ctx { received: Instant::now(), discord_id: 9140, guild: None, name: "Update caller".into() };
+            let user = db.user(id).await?;
+            let existing = already_running.then(|| bot.ingest.claim(user.discord_hash).unwrap());
+            let out = bot.run_embed(&ctx, user, Cmd::Update).await?;
+            assert!(out.description.unwrap().contains("You'll get a DM"));
+            for _ in 0..3 {
+                let out = bot.run_embed(&ctx, db.user(id).await?, Cmd::Update).await?;
+                assert!(out.description.unwrap().contains("already scheduled"));
+            }
+            release.send(()).unwrap();
+            let running = existing.map(|guard| {
+                let ingest = bot.ingest.clone();
+                tokio::spawn(async move { ingest.index_now(id, guard).await })
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
+            if let Some(running) = running {
+                assert_eq!(running.await?.is_ok(), success);
+            }
+            let user = db.user(id).await?;
+            assert_eq!(user.indexed, success);
+            assert_eq!(user.lb_token.is_none(), success);
+            assert!(bot.index_notifications.lock().unwrap().is_empty());
+            db.delete_user(id).await?;
+        }
+        Ok(())
+    }
+
+
+    #[tokio::test]
     async fn art_timeout_uses_the_known_cover_and_track_link() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -1936,6 +2112,7 @@ mod tests {
         }).await?;
         fake?;
         assert!(login?.description.unwrap().contains("Invalid token"));
+        assert!(bot.index_notifications.lock().unwrap().is_empty());
         bot.run_embed(&ctx, user, Cmd::Remove { confirm: true }).await?;
         assert!(db.user_by_discord(ctx.discord_id).await?.is_none());
         Ok(())

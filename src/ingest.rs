@@ -78,6 +78,7 @@ pub struct Ingest {
     /// Full indexes processed at the same time: download and parse (or page through) a whole history and write it.
     /// The rest wait their turn in order, so many logins at once don't spike memory and disk.
     heavy: Semaphore,
+    idle: tokio::sync::Notify,
 }
 
 /// Removes the user from the busy set when the work ends.
@@ -85,12 +86,13 @@ pub(crate) struct BusyGuard(Arc<Ingest>, i64);
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         self.0.busy.lock().unwrap().remove(&self.1);
+        self.0.idle.notify_waiters();
     }
 }
 
 impl Ingest {
     pub fn new(db: Db, lb: Lb) -> Arc<Self> {
-        Arc::new(Self { db, lb, busy: Mutex::default(), recent: Mutex::default(), heavy: Semaphore::new(2) })
+        Arc::new(Self { db, lb, busy: Mutex::default(), recent: Mutex::default(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new() })
     }
 
     pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
@@ -99,6 +101,21 @@ impl Ingest {
 
     pub fn is_busy(&self, discord_hash: i64) -> bool {
         self.busy.lock().unwrap().contains(&discord_hash)
+    }
+
+    pub(crate) async fn wait_for_index(&self, user_id: i32) -> Result<Option<i32>> {
+        let user = self.db.user(user_id).await?;
+        loop {
+            // Create the waiter before checking the claim so completion cannot be missed.
+            let idle = self.idle.notified();
+            if !self.is_busy(user.discord_hash) {
+                break;
+            }
+            idle.await;
+        }
+        let user = self.db.user(user_id).await?;
+        anyhow::ensure!(user.indexed, "history import did not complete");
+        Ok(Some(user.listens))
     }
 
     /// Indexes the whole history from scratch. Runs in the background.
