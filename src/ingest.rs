@@ -165,7 +165,7 @@ impl Ingest {
             Ok(None) => {
                 tx.rollback().await?;
                 self.db.set_export_id(user_id, None).await?;
-                anyhow::bail!("export and catch-up do not match the ListenBrainz count");
+                anyhow::bail!("export and catch-up are missing listens from the ListenBrainz count");
             }
             Err(error) if error.is::<PagingLimit>() => {
                 tx.rollback().await?;
@@ -199,9 +199,14 @@ impl Ingest {
             };
             let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
             if before == after {
-                if usize::try_from(after).ok() != Some(total) {
-                    tracing::warn!(user_id = user.id, total, upstream_count = after, "export count mismatch");
+                let upstream_count = usize::try_from(after)?;
+                if total < upstream_count {
+                    tracing::warn!(user_id = user.id, total, upstream_count = after, "export is missing listens");
                     return Ok(None);
+                }
+                if total > upstream_count {
+                    // A lower LB count can reflect pending deletions; it does not prove the export is incomplete.
+                    tracing::warn!(user_id = user.id, total, upstream_count = after, "export count mismatch");
                 }
                 return Ok(Some((total, verified_boundary)));
             }
@@ -1211,6 +1216,7 @@ mod tests {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let database = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = database.upsert_user(401, "resumed-export", "token").await?;
+        database.store(id, Vec::new(), true).await?;
         database.set_export_id(id, Some(42)).await?;
         let first = r#"{"listened_at":100.1,"recording_msid":"first","track_metadata":{"artist_name":"Resumed","track_name":"First"}}"#;
         let next = r#"{"listened_at":100.9,"recording_msid":"next","track_metadata":{"artist_name":"Resumed","track_name":"Next"}}"#;
@@ -1218,12 +1224,20 @@ mod tests {
         zip.start_file("listens/2024/1.jsonl", zip::write::SimpleFileOptions::default())?;
         writeln!(zip, "{first}")?;
         let archive = zip.finish()?.into_inner();
-        for stalled in [true, false] {
+        for (stalled, upstream_count) in [(true, 2), (false, 2), (false, 1), (false, 3)] {
+            if database.user(id).await?.indexed {
+                database.upsert_user(401, "resumed-export", "token").await?;
+                database.set_export_id(id, Some(42)).await?;
+            }
+            if upstream_count == 3 {
+                let saved = database.intern(&[listen(50, 7), listen(60, 8), listen(70, 9)]).await?;
+                database.store(id, saved, true).await?;
+            }
             let archive = archive.clone();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
             let server = tokio::spawn(async move {
-                let count = br#"{"payload":{"count":2}}"#.to_vec();
+                let count = format!(r#"{{"payload":{{"count":{upstream_count}}}}}"#).into_bytes();
                 let replies = [
                     ("/1/export/42", "application/json", br#"{"export_id":42,"status":"completed"}"#.to_vec()),
                     ("/1/export/42/download", "application/zip", archive),
@@ -1255,6 +1269,15 @@ mod tests {
                 let user = database.user(id).await?;
                 assert!(!user.indexed && user.lb_token.is_some() && user.export_id == Some(42));
                 assert_eq!(user.listens, 0);
+            } else if upstream_count == 3 {
+                let error = ingest.index_now(id, guard).await.unwrap_err();
+                assert!(error.to_string().contains("missing listens"));
+                let user = database.user(id).await?;
+                assert!(!user.indexed && user.lb_token.is_some() && user.export_id.is_none());
+                assert_eq!((user.listens, user.last_ts), (3, 70));
+                assert_eq!(database.token(&user)?.as_deref(), Some("token"));
+                let (history, _) = database.history_since(&user, None, i64::MIN).await?.unwrap();
+                assert_eq!(history.iter().map(|entry| entry.ts).collect::<Vec<_>>(), [50, 60, 70]);
             } else {
                 assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), ingest.index_now(id, guard)).await??, Some(2));
                 let user = database.user(id).await?;
