@@ -10,7 +10,7 @@ use twilight_model::{
     application::{
         command::{Command, CommandType},
         interaction::{
-            Interaction, InteractionData, InteractionType,
+            Interaction, InteractionContextType, InteractionData, InteractionType,
             application_command::{CommandData, CommandOptionValue},
             modal::ModalInteractionComponent,
         },
@@ -25,7 +25,8 @@ use twilight_model::{
     gateway::payload::outgoing::RequestGuildMembers,
     guild::Permissions,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
-    id::{Id, marker::{ApplicationMarker, GuildMarker}},
+    id::{AnonymizableId, Id, marker::{ApplicationMarker, GuildMarker}},
+    oauth::ApplicationIntegrationType,
     user::User,
 };
 use twilight_util::builder::{
@@ -430,7 +431,12 @@ fn parse_text(word: &str, rest: &str) -> Option<Cmd> {
     }
 }
 
-pub fn slash_commands() -> Vec<Command> {
+/// Slash commands that depend on a server's member list or custom prefix and are hidden in DMs.
+const SERVER_ONLY_SLASH: [&str; 8] = [
+    "wk", "wkalbum", "wktrack", "prefix", "refreshmembers", "taste", "affinity", "servericeberg",
+];
+
+pub fn slash_commands(user_install: bool) -> Vec<Command> {
     let cmd = |name: &str, desc: &str| CommandBuilder::new(name, desc, CommandType::ChatInput);
     let query = |desc: &str| StringBuilder::new("query", desc).required(false).autocomplete(true);
     let mut out = vec![
@@ -492,6 +498,25 @@ pub fn slash_commands() -> Vec<Command> {
         out.push(c.build());
     }
     out.push(crate::chart::slash_command());
+    let dm_contexts = if user_install {
+        vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
+    } else {
+        vec![InteractionContextType::Guild, InteractionContextType::BotDm]
+    };
+    let dm_integrations = if user_install {
+        vec![ApplicationIntegrationType::GuildInstall, ApplicationIntegrationType::UserInstall]
+    } else {
+        vec![ApplicationIntegrationType::GuildInstall]
+    };
+    for command in &mut out {
+        if SERVER_ONLY_SLASH.contains(&command.name.as_str()) {
+            command.contexts = Some(vec![InteractionContextType::Guild]);
+            command.integration_types = Some(vec![ApplicationIntegrationType::GuildInstall]);
+        } else {
+            command.contexts = Some(dm_contexts.clone());
+            command.integration_types = Some(dm_integrations.clone());
+        }
+    }
     out
 }
 
@@ -603,6 +628,15 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
 
 fn display_name(user: &User, nick: Option<&str>) -> String {
     nick.or(user.global_name.as_deref()).unwrap_or(&user.name).to_owned()
+}
+
+/// The server id only when the bot itself is installed there; a user-installed interaction in another server has no roster.
+fn interaction_guild(i: &Interaction) -> Option<i64> {
+    let guild = i.guild_id?;
+    match i.authorizing_integration_owners.guild {
+        Some(AnonymizableId::Id(owner)) if owner == guild => Some(guild.get() as i64),
+        _ => None,
+    }
 }
 
 impl Bot {
@@ -858,15 +892,7 @@ impl Bot {
             name: display_name(&msg.author, msg.member.as_ref().and_then(|m| m.nick.as_deref())),
         };
         let typing = self.http.create_typing_trigger(msg.channel_id);
-        let response = async {
-            match cmd {
-                Cmd::Login => reply("Use `/login` so your token stays private.").into(),
-                Cmd::Prefix(_) => reply(format!("Prefix: `{prefix}`. Use `/prefix` to change it (needs Manage Server).")).into(),
-                Cmd::RefreshMembers => reply("Use `/refreshmembers` to reload the member list (needs Manage Server).").into(),
-                Cmd::FeaturedBlock => self.featured_block(&ctx).await.unwrap_or_else(error_reply).into(),
-                cmd => self.run(&ctx, cmd).await.unwrap_or_else(failed),
-            }
-        };
+        let response = self.run_text(&ctx, &prefix, cmd);
         tokio::pin!(response);
         let out: Out = tokio::select! {
             out = &mut response => out,
@@ -884,12 +910,24 @@ impl Bot {
         Ok(())
     }
 
+    async fn run_text(&self, ctx: &Ctx, prefix: &str, cmd: Cmd) -> Out {
+        match cmd {
+            Cmd::Login => reply("Use `/login` so your token stays private.").into(),
+            Cmd::Prefix(_) if ctx.guild.is_none() => reply(format!("Prefix: `{prefix}`. Custom prefixes only work in servers.")).into(),
+            Cmd::Prefix(_) => reply(format!("Prefix: `{prefix}`. Use `/prefix` to change it (needs Manage Server).")).into(),
+            Cmd::RefreshMembers if ctx.guild.is_none() => reply("This command only works in servers.").into(),
+            Cmd::RefreshMembers => reply("Use `/refreshmembers` to reload the member list (needs Manage Server).").into(),
+            Cmd::FeaturedBlock => self.featured_block(ctx).await.unwrap_or_else(error_reply).into(),
+            cmd => self.run(ctx, cmd).await.unwrap_or_else(failed),
+        }
+    }
+
     async fn on_interaction(&self, i: &Interaction, sender: &MessageSender, received: Instant, login_guard: Option<crate::ingest::BusyGuard>) -> Result<()> {
         let Some(user) = i.author() else { return Ok(()) };
         let ctx = Ctx {
             received,
             discord_id: user.id.get() as i64,
-            guild: i.guild_id.map(|g| g.get() as i64),
+            guild: interaction_guild(i),
             name: display_name(user, i.member.as_ref().and_then(|m| m.nick.as_deref())),
         };
         let client = self.http.interaction(self.app_id);
@@ -902,7 +940,7 @@ impl Bot {
                 if cmd == Cmd::RefreshMembers {
                     // Acknowledge before waiting for any roster write already in progress.
                     self.defer(i, true).await?;
-                    let text = match i.guild_id {
+                    let text = match ctx.guild.map(|g| Id::new(g as u64)) {
                         Some(g) => match self.request_members(g, sender).await {
                             Ok(()) => "Reloading the member list. WhoKnows will reflect it once the list is complete.",
                             Err(e) => {
@@ -2109,7 +2147,7 @@ mod tests {
         for c in PERIOD_CHOICES {
             assert!(crate::stats::period(c.1).is_some(), "{c:?}");
         }
-        assert!(slash_commands().len() > HIST_SLASH.len());
+        assert!(slash_commands(false).len() > HIST_SLASH.len());
     }
 
     #[test]
@@ -2160,9 +2198,77 @@ mod tests {
 
     #[test]
     fn slash_list_and_escape() {
-        assert_eq!(slash_commands().len(), 45);
+        assert_eq!(slash_commands(false).len(), 45);
         assert_eq!(escape("a*b_c"), "a\\*b\\_c");
         assert_eq!(link_text("Vignette (Live In Mexico City)"), "Vignette (Live In Mexico City)");
         assert_eq!(link_text("Song [Remix]"), "Song (Remix)");
+    }
+
+    #[test]
+    fn slash_command_contexts_and_integrations() {
+        for user_install in [false, true] {
+            let commands = slash_commands(user_install);
+            assert_eq!(commands.len(), 45);
+            let expected_dm_contexts = if user_install {
+                vec![InteractionContextType::Guild, InteractionContextType::BotDm, InteractionContextType::PrivateChannel]
+            } else {
+                vec![InteractionContextType::Guild, InteractionContextType::BotDm]
+            };
+            let expected_dm_integrations = if user_install {
+                vec![ApplicationIntegrationType::GuildInstall, ApplicationIntegrationType::UserInstall]
+            } else {
+                vec![ApplicationIntegrationType::GuildInstall]
+            };
+            for command in &commands {
+                twilight_validate::command::command(command).unwrap_or_else(|e| panic!("{}: {e}", command.name));
+                if SERVER_ONLY_SLASH.contains(&command.name.as_str()) {
+                    assert_eq!(command.contexts.as_deref(), Some(&[InteractionContextType::Guild][..]), "{}", command.name);
+                    assert_eq!(command.integration_types.as_deref(), Some(&[ApplicationIntegrationType::GuildInstall][..]), "{}", command.name);
+                } else {
+                    assert_eq!(command.contexts.as_deref(), Some(expected_dm_contexts.as_slice()), "{}", command.name);
+                    assert_eq!(command.integration_types.as_deref(), Some(expected_dm_integrations.as_slice()), "{}", command.name);
+                }
+            }
+            for name in SERVER_ONLY_SLASH {
+                assert!(commands.iter().any(|c| c.name == name), "missing server-only command {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn interaction_guild_requires_guild_installation() -> Result<()> {
+        let make = |guild_id: Option<&str>, owners: serde_json::Value| -> Result<Interaction> {
+            let mut value = serde_json::json!({
+                "id": "1", "application_id": "2", "type": 2, "token": "fixture",
+                "attachment_size_limit": 0, "authorizing_integration_owners": owners, "entitlements": [],
+                "data": {"id": "3", "name": "np", "type": 1},
+                "user": {"id": "4", "username": "tester", "discriminator": "0"},
+            });
+            if let Some(id) = guild_id {
+                value["guild_id"] = serde_json::json!(id);
+            }
+            Ok(serde_json::from_value(value)?)
+        };
+        assert_eq!(interaction_guild(&make(Some("42"), serde_json::json!({"0": "42"}))?), Some(42));
+        assert_eq!(interaction_guild(&make(Some("42"), serde_json::json!({"1": "4"}))?), None);
+        assert_eq!(interaction_guild(&make(None, serde_json::json!({"0": "0"}))?), None);
+        assert_eq!(interaction_guild(&make(None, serde_json::json!({"1": "4"}))?), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dm_text_commands_reply_appropriately() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let bot = crate::meta::tests::bot(db, crate::lb::Lb::new(String::new()));
+        let dm = Ctx { received: Instant::now(), discord_id: 410, guild: None, name: "DM user".into() };
+        let server = Ctx { received: Instant::now(), discord_id: 410, guild: Some(411), name: "Server user".into() };
+        assert_eq!(bot.prefix(None), DEFAULT_PREFIX);
+        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Help).await.embed.description.unwrap().contains("**Commands**"));
+        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::Prefix(None)).await.embed.description.unwrap().contains("only work in servers"));
+        assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::Prefix(None)).await.embed.description.unwrap().contains("Use `/prefix`"));
+        assert!(bot.run_text(&dm, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("only works in servers"));
+        assert!(bot.run_text(&server, DEFAULT_PREFIX, Cmd::RefreshMembers).await.embed.description.unwrap().contains("Use `/refreshmembers`"));
+        Ok(())
     }
 }
