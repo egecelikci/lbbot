@@ -71,18 +71,16 @@ impl Hist {
     }
 }
 
-/// Words a command can take in any order: a period, a kind, a number; the rest is a name.
+/// Words a command can take in any order: a period, a kind, a number.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Opts {
     pub period: Option<(Option<i64>, String)>,
     pub kind: Option<Kind>,
     pub number: Option<i64>,
-    pub rest: String,
 }
 
 pub(crate) fn opts(arg: &str) -> Opts {
     let mut o = Opts::default();
-    let mut rest = Vec::new();
     for w in arg.split_whitespace() {
         let kind = match w.to_lowercase().as_str() {
             "artist" | "artists" => Some(Kind::Artist),
@@ -96,11 +94,8 @@ pub(crate) fn opts(arg: &str) -> Opts {
             o.period = Some(p);
         } else if let Some(n) = o.number.is_none().then(|| w.replace([',', '.'], "").parse().ok()).flatten() {
             o.number = Some(n);
-        } else {
-            rest.push(w);
         }
     }
-    o.rest = rest.join(" ");
     o
 }
 
@@ -236,6 +231,33 @@ impl Bot {
                 None => Ok(reply("The server iceberg only works in servers.").into()),
             };
         }
+        if cmd == Hc::Taste {
+            let Some(guild) = ctx.guild else { return Ok(reply("Taste only works in servers.").into()) };
+            if self.roster_ticket(guild).is_none() {
+                return Ok(roster_pending().into());
+            }
+            let Some((id, rest)) = mention(arg) else { return Ok(reply("Mention someone to compare with: `,taste @user`").into()) };
+            let Some(other) = self.db().user_by_discord(id).await? else { return Ok(member_missing().into()) };
+            if other.id == user.id {
+                return Ok(reply("That's you. Mention someone else.").into());
+            }
+            if let Err(e) = self.ingest.refresh_for_command(user).await {
+                tracing::warn!(error = ?e, "update during history command failed");
+            }
+            let (from, label) = since(&opts(rest), None, "all time");
+            let theirs = match self.load_member(guild, &other, from).await? {
+                Ok(history) => history,
+                Err(response) => return Ok(response.into()),
+            };
+            let Some(mine) = self.load_window(user, from, true).await? else { return Ok(account_changed().into()) };
+            return Ok(with_note(self.taste(&mine, &theirs, &other, from, &label).await?, note).into());
+        }
+        if cmd == Hc::Affinity {
+            let Some(guild) = ctx.guild else { return Ok(reply("Affinity only works in servers.").into()) };
+            if self.roster_ticket(guild).is_none() {
+                return Ok(roster_pending().into());
+            }
+        }
         if let Err(e) = self.ingest.refresh_for_command(user).await {
             tracing::warn!(error = ?e, "update during history command failed");
         }
@@ -258,9 +280,22 @@ impl Bot {
             let out = embed(format!("Your {} listen", ordinal(n)), format!("**{}**\n{} ({})", names[&entry.track], date(entry.ts), ago(entry.ts)));
             return Ok(with_note(out.build(), note).into());
         }
-        let Some(h) = self.load(user).await? else { return Ok(account_changed().into()) };
+        let (from, need_artists) = match cmd {
+            Hc::Pace | Hc::Hidden | Hc::Unlinked => (i64::MIN, false),
+            Hc::Receipt => (since(&o, Some(30), "month").0, false),
+            Hc::Decades | Hc::Clock => (since(&o, None, "all time").0, false),
+            Hc::Iceberg | Hc::Obscurity => (since(&o, None, "all time").0, true),
+            Hc::Growth => {
+                let tz = Tz::new(user.tz.as_deref());
+                let this = stats::civil(tz.day(now())).0;
+                let (year, artist) = crate::fun::year_and_artist(arg, this);
+                (year.map_or(i64::MIN, |y| tz.start(stats::days_from_civil(y, 1, 1))), !artist.is_empty())
+            }
+            _ => (i64::MIN, true),
+        };
+        let Some(h) = self.load_window(user, from, need_artists).await? else { return Ok(account_changed().into()) };
         let out = match cmd {
-            Hc::Overview => unreachable!("handled above"),
+            Hc::Overview | Hc::Taste | Hc::Milestone | Hc::ServerIceberg => unreachable!("handled above"),
             Hc::Streak => self.streak(&h).await?,
             Hc::Streaks => {
                 let kind = o.kind.unwrap_or(Kind::Artist);
@@ -302,7 +337,7 @@ impl Bot {
             },
             Hc::Pace => {
                 let total = h.entries.len() as i64;
-                let goal = o.number.unwrap_or_else(|| stats::next_goal(total, false));
+                let goal = o.number.filter(|&g| g > 0).unwrap_or_else(|| stats::next_goal(total, false));
                 pace_embed("Your pace", &o, total, goal, &h.entries, |_| true)
             }
             Hc::ArtistPace => {
@@ -317,7 +352,6 @@ impl Bot {
                     Err(e) => return Ok(e.into()),
                 }
             }
-            Hc::Milestone => unreachable!("handled above"),
             Hc::Year => {
                 let this = stats::civil(h.today()).0;
                 let year = o.number.filter(|y| (1970..=this).contains(y)).unwrap_or(this);
@@ -328,7 +362,7 @@ impl Bot {
                 let plays = stats::range(&h.entries, from, to).len();
                 let mut footer = h.tz_note();
                 if before > 0 {
-                    footer = format!("{:+.0}% plays compared to {}\n{footer}", (plays as f64 / before as f64 - 1.0) * 100.0, year - 1);
+                    footer = format!("{:+.0}% plays compared to {}\n{footer}", pct_delta(plays, before), year - 1);
                 }
                 e.footer(EmbedFooterBuilder::new(footer))
             }
@@ -341,18 +375,14 @@ impl Bot {
                     let plays = stats::range(&h.entries, from, i64::MAX).len();
                     let before = stats::range(&h.entries, from - days * DAY, from).len();
                     if before > 0 {
-                        footer = format!("{:+.0}% plays compared to the {label} before\n{footer}", (plays as f64 / before as f64 - 1.0) * 100.0);
+                        footer = format!("{:+.0}% plays compared to the {label} before\n{footer}", pct_delta(plays, before));
                     }
                 }
                 e.footer(EmbedFooterBuilder::new(footer))
             }
-            Hc::Taste => match ctx.guild {
-                Some(g) => return Ok(self.taste(user, &h, g, arg).await?.into()),
-                None => return Ok(reply("Taste only works in servers.").into()),
-            },
             Hc::Affinity => match ctx.guild {
                 Some(g) => self.affinity(user, &h, g).await?,
-                None => return Ok(reply("Affinity only works in servers.").into()),
+                None => unreachable!("checked above"),
             },
             Hc::Iceberg => {
                 let (from, label) = since(&o, None, "all time");
@@ -370,7 +400,6 @@ impl Bot {
             Hc::Obsessions => self.obsessions(&h).await?,
             Hc::Hidden => self.hidden(&h, &o).await?,
             Hc::Obscurity => self.obscurity(ctx, user, &h, &o).await?,
-            Hc::ServerIceberg => unreachable!("handled above"),
             Hc::Decades => return self.decades(ctx, &h, &o, note).await,
             Hc::ListeningTime => self.listening_time(&h, &o).await?,
             Hc::Clock => return self.clock(ctx, &h, &o, note).await,
@@ -411,13 +440,13 @@ impl Bot {
         tags
     }
 
-    pub(crate) async fn load(&self, user: &User) -> Result<Option<Hist>> {
-        self.load_since(user, i64::MIN).await
+    pub(crate) async fn load_since(&self, user: &User, from: i64) -> Result<Option<Hist>> {
+        self.load_window(user, from, true).await
     }
 
-    pub(crate) async fn load_since(&self, user: &User, from: i64) -> Result<Option<Hist>> {
+    pub(crate) async fn load_window(&self, user: &User, from: i64, need_artists: bool) -> Result<Option<Hist>> {
         let Some((entries, listens)) = self.db().history_since(user, None, from).await? else { return Ok(None) };
-        Ok(Some(self.history_stats(user, entries, listens).await?))
+        Ok(Some(self.history_stats(user, entries, listens, need_artists).await?))
     }
 
     pub(crate) async fn load_member(&self, guild: i64, user: &User, from: i64) -> Result<Result<Hist, Embed>> {
@@ -425,14 +454,19 @@ impl Bot {
             return Ok(Err(roster_pending()));
         };
         let Some((entries, listens)) = entries else { return Ok(Err(member_missing())) };
-        Ok(Ok(self.history_stats(user, entries, listens).await?))
+        Ok(Ok(self.history_stats(user, entries, listens, true).await?))
     }
 
-    async fn history_stats(&self, user: &User, entries: Vec<Entry>, listens: i32) -> Result<Hist> {
-        let mut tracks: Vec<i32> = entries.iter().map(|e| e.track).collect();
-        tracks.sort_unstable();
-        tracks.dedup();
-        Ok(Hist { artist: self.db().track_artists(&tracks).await?, entries, listens, tz: Tz::new(user.tz.as_deref()) })
+    async fn history_stats(&self, user: &User, entries: Vec<Entry>, listens: i32, need_artists: bool) -> Result<Hist> {
+        let artist = if need_artists {
+            let mut tracks: Vec<i32> = entries.iter().map(|e| e.track).collect();
+            tracks.sort_unstable();
+            tracks.dedup();
+            self.db().track_artists(&tracks).await?
+        } else {
+            HashMap::new()
+        };
+        Ok(Hist { artist, entries, listens, tz: Tz::new(user.tz.as_deref()) })
     }
 
     /// Escaped display names; an id without one shows as "?".
@@ -564,25 +598,12 @@ impl Bot {
     }
 
     /// Only with members of this server: a mention is just an id, and hidden (`/privacy`) users appear only in their own servers.
-    async fn taste(&self, user: &User, mine: &Hist, guild: i64, arg: &str) -> Result<Embed> {
-        let Some((id, rest)) = mention(arg) else { return Ok(reply("Mention someone to compare with: `,taste @user`")) };
-        if self.roster_ticket(guild).is_none() {
-            return Ok(roster_pending());
-        }
-        let Some(other) = self.db().user_by_discord(id).await? else { return Ok(member_missing()) };
-        if other.id == user.id {
-            return Ok(reply("That's you. Mention someone else."));
-        }
-        let (from, label) = since(&opts(rest), None, "all time");
-        let theirs = match self.load_member(guild, &other, from).await? {
-            Ok(history) => history,
-            Err(response) => return Ok(response),
-        };
+    async fn taste(&self, mine: &Hist, theirs: &Hist, other: &User, from: i64, label: &str) -> Result<Embed> {
         let count = |h: &Hist| -> (HashMap<i32, i64>, i64) {
             let slice = stats::range(&h.entries, from, i64::MAX);
             (stats::top(slice, h.key(Kind::Artist)).into_iter().map(|(k, n)| (k, i64::from(n))).collect(), slice.len() as i64)
         };
-        let ((a, at), (b, bt)) = (count(mine), count(&theirs));
+        let ((a, at), (b, bt)) = (count(mine), count(theirs));
         let score = stats::affinity(&a, at, &b, bt) * 100.0;
         let mut shared: Vec<(i32, i64, i64)> = a.iter().filter_map(|(k, pa)| b.get(k).map(|pb| (*k, *pa, *pb))).collect();
         shared.sort_unstable_by_key(|(k, pa, pb)| (std::cmp::Reverse((*pa * bt).min(*pb * at)), *k));
@@ -655,17 +676,32 @@ impl Bot {
         let all = stats::top(slice, |e| Some(e.track));
         let top = &all[..all.len().min(12)];
         let names = self.db().names(Kind::Track, &top.iter().map(|t| t.0).collect::<Vec<_>>()).await?;
-        const WIDTH: usize = 34;
-        let rule = "-".repeat(WIDTH);
-        let mut text = format!("{:^WIDTH$}\n{:^WIDTH$}\n{rule}\nQTY  ITEM\n", "LISTENBRAINZ RECEIPT", format!("{} · {label}", user.lb_name));
-        for (k, n) in top {
-            // Backticks would end the code block.
-            let item: String = names.get(k).map_or("?", String::as_str).replace('`', "'").chars().take(WIDTH - 5).collect();
-            text.push_str(&format!("{n:>3}  {item}\n"));
-        }
-        text.push_str(&format!("{rule}\nTOTAL PLAYS{:>w$}\nTRACKS{:>v$}\n{rule}\n{:^WIDTH$}", slice.len(), all.len(), "THANK YOU FOR LISTENING", w = WIDTH - 11, v = WIDTH - 6));
-        Ok(embed(String::new(), format!("```\n{text}\n```")))
+        let items: Vec<(u32, &str)> = top.iter().map(|(k, n)| (*n, names.get(k).map_or("?", String::as_str))).collect();
+        Ok(embed(String::new(), format_receipt(&user.lb_name, label, &items, all.len(), slice.len())))
     }
+}
+
+fn clean_receipt_cell(s: &str) -> String {
+    // Backticks would close the Discord code block and newlines would inject forged rows.
+    s.chars().map(|c| match c { '`' => '\'', '\r' | '\n' => ' ', c => c }).collect()
+}
+
+fn format_receipt(lb_name: &str, label: &str, items: &[(u32, &str)], tracks: usize, total: usize) -> String {
+    const WIDTH: usize = 34;
+    let rule = "-".repeat(WIDTH);
+    let header = format!("{} · {label}", clean_receipt_cell(lb_name));
+    let mut text = format!("{:^WIDTH$}\n{:^WIDTH$}\n{rule}\nQTY  ITEM\n", "LISTENBRAINZ RECEIPT", header);
+    for (n, raw) in items {
+        let item: String = clean_receipt_cell(raw).chars().take(WIDTH - 5).collect();
+        text.push_str(&format!("{n:>3}  {item}\n"));
+    }
+    text.push_str(&format!("{rule}\nTOTAL PLAYS{:>w$}\nTRACKS{:>v$}\n{rule}\n{:^WIDTH$}", total, tracks, "THANK YOU FOR LISTENING", w = WIDTH - 11, v = WIDTH - 6));
+    format!("```\n{text}\n```")
+}
+
+fn pct_delta(plays: usize, before: usize) -> f64 {
+    let p = ((plays as f64 / before as f64 - 1.0) * 100.0).round();
+    if p == 0.0 { 0.0 } else { p }
 }
 
 /// A reply that is one picture, with a footer.
@@ -707,15 +743,28 @@ fn pace_embed(title: &str, o: &Opts, total: i64, goal: i64, entries: &[Entry], m
     };
     let recent = stats::range(entries, from, i64::MAX).iter().filter(|e| matching(e)).count() as f64;
     let per_day = recent / ((now() - from) as f64 / DAY as f64).max(1.0);
-    let text = if goal <= total {
-        format!("You're already past **{goal}**: you have **{total}** plays.")
-    } else if per_day == 0.0 {
-        format!("No plays ({label}), so there's no pace to go by. You have **{total}** plays.")
-    } else {
-        let eta = now() + ((goal - total) as f64 / per_day * DAY as f64) as i64;
-        format!("At **{per_day:.1}** plays a day ({label}), you'll reach **{goal}** plays on {} ({}).\nYou have **{total}** now.", date(eta), ago(eta))
-    };
-    embed(title.to_owned(), text)
+    embed(title.to_owned(), pace_text(total, goal, per_day, &label, now()))
+}
+
+fn pace_text(total: i64, goal: i64, per_day: f64, label: &str, current: i64) -> String {
+    const MAX_DISCORD_TS: f64 = 253_402_300_799.0;
+    if goal <= total {
+        return format!("You're already past **{goal}**: you have **{total}** plays.");
+    }
+    if per_day <= 0.0 {
+        return format!("No plays ({label}), so there's no pace to go by. You have **{total}** plays.");
+    }
+    let rate = if per_day < 0.05 { "<0.1".to_owned() } else { format!("{per_day:.1}") };
+    let wait_secs = (goal - total) as f64 / per_day * DAY as f64;
+    if !wait_secs.is_finite() || current as f64 + wait_secs > MAX_DISCORD_TS {
+        let years = wait_secs / (365.25 * DAY as f64);
+        if years.is_finite() && years <= 1_000_000.0 {
+            return format!("At **{rate}** plays a day ({label}), you'll reach **{goal}** plays in about **{years:.0}** years.\nYou have **{total}** now.");
+        }
+        return format!("At **{rate}** plays a day ({label}), reaching **{goal}** plays is thousands of years away.\nYou have **{total}** now.");
+    }
+    let eta = current + wait_secs.round() as i64;
+    format!("At **{rate}** plays a day ({label}), you'll reach **{goal}** plays on {} ({}).\nYou have **{total}** now.", date(eta), ago(eta))
 }
 
 #[cfg(test)]
@@ -730,9 +779,9 @@ mod tests {
     #[test]
     fn options_and_mentions() {
         let o = opts("tracks 2,000 week Radiohead live");
-        assert_eq!((o.kind, o.number, o.rest.as_str()), (Some(Kind::Track), Some(2000), "Radiohead live"));
+        assert_eq!((o.kind, o.number), (Some(Kind::Track), Some(2000)));
         assert_eq!(o.period.map(|p| p.0), Some(Some(7)));
-        assert_eq!(opts("").rest, "");
+        assert_eq!(opts(""), Opts::default());
         assert_eq!(mention("<@!123> month"), Some((123, "month")));
         assert_eq!(mention("<@45>"), Some((45, "")));
         assert_eq!(mention("someone"), None);
@@ -752,5 +801,20 @@ mod tests {
         assert_eq!(goal_and_name("The 1975"), (None, "The 1975"));
         assert_eq!(goal_and_name("0 50 Cent"), (Some(0), "50 Cent"), "slash: goal 0 is the default goal");
         assert_eq!(goal_and_name("500 "), (Some(500), ""), "slash: no artist is what's playing");
+    }
+
+    #[test]
+    fn pace_and_receipt_edge_cases() {
+        let now_ts = 1_750_000_000;
+        assert!(pace_text(100, 100, 1.0, "last month", now_ts).contains("already past"));
+        assert!(pace_text(100, 200, 0.0, "last month", now_ts).contains("no pace to go by"));
+        assert!(pace_text(10, 100, 0.01, "last month", now_ts).contains("**<0.1** plays a day"));
+        assert!(pace_text(10, i64::MAX, 0.01, "last month", now_ts).contains("thousands of years away"));
+        assert_eq!(format!("{:+.0}%", pct_delta(999, 1000)), "+0%");
+
+        let rendered = format_receipt("user`\ninjected", "month", &[(3, "Song`\r\nfake line")], 1, 3);
+        // Only the opening and closing fence may hold triple backticks.
+        assert_eq!(rendered.matches("```").count(), 2);
+        assert!(!rendered.contains("fake line\nTOTAL"));
     }
 }

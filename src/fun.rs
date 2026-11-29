@@ -26,7 +26,7 @@ fn footer(e: EmbedBuilder, text: impl Into<String>) -> EmbedBuilder {
 
 /// `,growth`'s argument: a leading year (1970 to `this`), then the artist exactly as typed, so "The 1975", "311" and
 /// "All Time Low" stay whole.
-fn year_and_artist(arg: &str, this: i64) -> (Option<i64>, &str) {
+pub(crate) fn year_and_artist(arg: &str, this: i64) -> (Option<i64>, &str) {
     let arg = arg.trim();
     let (first, rest) = arg.split_once(' ').unwrap_or((arg, ""));
     if first == "0" {
@@ -95,7 +95,9 @@ impl Bot {
         let (this_year, month, day) = stats::civil(today);
         let first_year = h.entries.first().map_or(this_year, |e| stats::civil(h.tz.day(e.ts)).0);
         let first_artist = stats::first_plays(&h.entries, h.key(Kind::Artist));
-        let mut sections = Vec::new();
+        let mut days_data = Vec::new();
+        let mut track_ids = Vec::new();
+        let mut artist_ids = Vec::new();
         for (year, d) in stats::same_days(today, first_year) {
             let slice = h.day(d);
             let Some(&(track, plays)) = stats::top(slice, |e| Some(e.track)).first() else { continue };
@@ -106,17 +108,25 @@ impl Bot {
                 .map(|r| r.0)
                 .take(3)
                 .collect();
-            let tracks = self.names_of(Kind::Track, [track]).await?;
-            let mut text = format!("**{year}** · {} plays ({} years ago)\nTop: {} ({plays})", slice.len(), this_year - year, tracks[&track]);
-            if !new.is_empty() {
-                let artists = self.names_of(Kind::Artist, new.iter().copied()).await?;
-                text.push_str(&format!("\nFirst listen: {}", new.iter().map(|a| artists[a].as_str()).collect::<Vec<_>>().join(", ")));
-            }
-            sections.push(text);
-            if sections.len() == 6 {
+            track_ids.push(track);
+            artist_ids.extend_from_slice(&new);
+            days_data.push((year, slice.len(), track, plays, new));
+            if days_data.len() == 6 {
                 break;
             }
         }
+        let tracks = if track_ids.is_empty() { HashMap::new() } else { self.names_of(Kind::Track, track_ids).await? };
+        let artists = if artist_ids.is_empty() { HashMap::new() } else { self.names_of(Kind::Artist, artist_ids).await? };
+        let mut sections: Vec<String> = days_data
+            .into_iter()
+            .map(|(year, total, track, plays, new)| {
+                let mut text = format!("**{year}** · {total} plays ({} years ago)\nTop: {} ({plays})", this_year - year, tracks[&track]);
+                if !new.is_empty() {
+                    text.push_str(&format!("\nFirst listen: {}", new.iter().map(|a| artists[a].as_str()).collect::<Vec<_>>().join(", ")));
+                }
+                text
+            })
+            .collect();
         let top: Vec<(i32, u32)> = stats::top(&h.entries, |e| Some(e.recording_key())).into_iter().take(300).collect();
         // Only the release section needs ListenBrainz; when it's down the years above still show.
         let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::RecordingDetails).await.unwrap_or_else(|e| {
@@ -124,14 +134,7 @@ impl Bot {
             HashMap::new()
         });
         let md = (month * 100 + day) as i32;
-        let born: Vec<(i32, u32, i32)> = top
-            .iter()
-            .filter_map(|&(t, n)| {
-                let r = facts.get(&t)?.released?;
-                (r % 10_000 == md && i64::from(r / 10_000) < this_year).then_some((t, n, r / 10_000))
-            })
-            .take(5)
-            .collect();
+        let born = pick_born_on_this_day(&top, &facts, md, this_year);
         if !born.is_empty() {
             let names = self.names_of(Kind::Track, born.iter().map(|b| b.0)).await?;
             let lines = born.iter().map(|(t, n, y)| format!("**{}**: out {} years ago today ({y}), {n} plays", names[t], this_year - i64::from(*y)));
@@ -175,7 +178,10 @@ impl Bot {
             }
         };
         let key = h.key(Kind::Artist);
-        let entries: Vec<Entry> = h.entries.iter().filter(|e| artist.is_none_or(|a| key(e) == Some(a))).copied().collect();
+        let entries: std::borrow::Cow<'_, [Entry]> = match artist {
+            Some(a) => std::borrow::Cow::Owned(h.entries.iter().filter(|e| key(e) == Some(a)).copied().collect()),
+            None => std::borrow::Cow::Borrowed(&h.entries),
+        };
         let civil = |t: i64| stats::civil(h.tz.day(t));
         let (kicker, bars) = match year {
             Some(y) => {
@@ -247,9 +253,14 @@ impl Bot {
         let mut mine_by_mbid = HashMap::<String, i64>::new();
         if from != i64::MIN {
             let all_time = stats::top(&h.entries, |e| Some(e.recording_key()));
-            let all_facts = self.db().track_facts(&all_time.iter().map(|t| t.0).collect::<Vec<_>>()).await?;
+            let missing_all: Vec<i32> = all_time.iter().map(|t| t.0).filter(|t| !facts.contains_key(t)).collect();
+            let extra_facts = if missing_all.is_empty() {
+                HashMap::new()
+            } else {
+                self.db().track_facts(&missing_all).await?
+            };
             for (track, plays) in all_time {
-                if let Some(mbid) = all_facts.get(&track).and_then(|f| f.mbid.as_ref()) {
+                if let Some(mbid) = facts.get(&track).or_else(|| extra_facts.get(&track)).and_then(|f| f.mbid.as_ref()) {
                     *mine_by_mbid.entry(mbid.clone()).or_default() += i64::from(plays);
                 }
             }
@@ -309,7 +320,7 @@ impl Bot {
         }
         let score = stats::underground(&rows.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>());
         // Only all-time scores are ranked, so everyone is compared over the same span.
-        if from == i64::MIN {
+        if from == i64::MIN && user.indexed {
             self.db().set_obscurity(user.id, &user.lb_name, score.round() as i16).await?;
         }
         rows.sort_by_key(|r| (r.2, r.0));
@@ -357,7 +368,10 @@ impl Bot {
         let slice = stats::range(&h.entries, from, i64::MAX);
         let top: Vec<(i32, u32)> = stats::top(slice, |e| Some(e.recording_key())).into_iter().take(500).collect();
         let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::RecordingDetails).await?;
-        let rows: Vec<(i32, u32)> = top.iter().filter_map(|&(t, n)| facts.get(&t)?.released.filter(|r| *r > 0).map(|r| (r / 10_000, n))).collect();
+        let this_year = stats::civil(h.today()).0 as i32;
+        let rows: Vec<(i32, u32)> = top.iter().filter_map(|&(t, n)| {
+            facts.get(&t)?.released.filter(|r| *r > 0).map(|r| (r / 10_000, n)).filter(|&(y, _)| (1860..=this_year).contains(&y))
+        }).collect();
         let (by_decade, Some(mean)) = stats::decades(&rows) else {
             return Ok(reply(format!("No release dates found for your tracks ({label}) yet.")).into());
         };
@@ -384,7 +398,10 @@ impl Bot {
             return Ok(embed(String::new(), format!("No listens ({label}).")));
         }
         let tracks: Vec<i32> = stats::top(slice, |e| Some(e.recording_key())).into_iter().map(|t| t.0).collect();
-        let facts = self.track_facts(&tracks, crate::meta::TrackField::RecordingDetails).await?;
+        let mut facts = self.track_facts(&tracks[..tracks.len().min(1000)], crate::meta::TrackField::RecordingDetails).await?;
+        if tracks.len() > 1000 {
+            facts.extend(self.db().track_facts(&tracks[1000..]).await?);
+        }
         let len = |t: i32| facts.get(&t).and_then(|f| f.length_ms).filter(|l| *l > 0).map(i64::from);
         let Some((avg, known)) = stats::average_length(slice, len) else {
             return Ok(embed(String::new(), format!("No track lengths found for your listens ({label}) yet.")));
@@ -395,7 +412,7 @@ impl Bot {
         let span = (now() - from.max(h.entries[0].ts)) as f64 / DAY as f64;
         let mut desc = format!("**{}** ({label}) · {} a day on average", duration(total), duration((total as f64 / span.max(1.0)) as i64));
         for (kind, title) in [(Kind::Artist, "Artists"), (Kind::Track, "Tracks")] {
-            let by = stats::time_by(slice, |e| if kind == Kind::Track { Some(e.recording_key()) } else { h.artist_identity(e) }, play);
+            let by = stats::time_by(slice, h.key(kind), play);
             let shown = &by[..by.len().min(5)];
             let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
             desc.push_str(&format!("\n\n**{title} by time**\n{}", numbered(shown.iter().map(|(k, ms)| format!("{}: {}", names[k], duration(*ms))))));
@@ -433,6 +450,34 @@ impl Bot {
         let e = embed(format!("Unlinked tracks: {} of your top {}", missing.len(), top.len()), numbered(lines));
         Ok(footer(e, "The bot has no verified MusicBrainz recording ID for these tracks. Check their mappings at listenbrainz.org/settings/link-listens"))
     }
+}
+
+fn pick_born_on_this_day(
+    top: &[(i32, u32)], facts: &HashMap<i32, crate::db::TrackFacts>, md: i32, this_year: i64,
+) -> Vec<(i32, u32, i32)> {
+    let mut merged: HashMap<&str, (i32, u32, i32)> = HashMap::new();
+    let mut out = Vec::new();
+    for &(t, n) in top {
+        let Some(f) = facts.get(&t) else { continue };
+        let Some(r) = f.released else { continue };
+        if r % 10_000 == md && i64::from(r / 10_000) < this_year {
+            let year = r / 10_000;
+            if let Some(mbid) = f.mbid.as_deref() {
+                merged.entry(mbid)
+                    .and_modify(|(_, count, best_y)| {
+                        *count += n;
+                        *best_y = (*best_y).min(year);
+                    })
+                    .or_insert((t, n, year));
+            } else {
+                out.push((t, n, year));
+            }
+        }
+    }
+    out.extend(merged.into_values());
+    out.sort_unstable_by_key(|&(t, n, _)| (std::cmp::Reverse(n), t));
+    out.truncate(5);
+    out
 }
 
 fn rank_hidden_recordings<'a>(
@@ -555,6 +600,26 @@ mod tests {
         assert_eq!(year_and_artist(" 2025  Radiohead ", 2026), (Some(2025), "Radiohead"));
         assert_eq!(year_and_artist("2025", 2026), (Some(2025), ""));
         assert_eq!(year_and_artist("2030 Radiohead", 2026), (None, "2030 Radiohead"), "a future year is part of the name");
+        assert_eq!(year_and_artist("0 1975", 2026), (None, "1975"));
+        assert_eq!(year_and_artist("0 2020 Vision", 2026), (None, "2020 Vision"));
         assert_eq!(year_and_artist("", 2026), (None, ""));
+
+        let h = Hist {
+            listens: 2,
+            entries: vec![
+                Entry { ts: 10, track: 1, album: 0, recording: 100, artist: 1000, source: 0 },
+                Entry { ts: 20, track: 1, album: 0, recording: 0, artist: 0, source: 0 },
+            ],
+            artist: HashMap::from([(1, 10)]),
+            tz: crate::tz::Tz::new(None),
+        };
+        assert_eq!(stats::time_by(&h.entries, h.key(Kind::Artist), |_| 100_000), [(10, 200_000)]);
+        assert_eq!(stats::time_by(&h.entries, h.key(Kind::Track), |_| 100_000), [(1, 200_000)]);
+
+        let facts = HashMap::from([
+            (1, crate::db::TrackFacts { mbid: Some("mb-same".into()), length_ms: None, released: Some(1999_0510) }),
+            (100, crate::db::TrackFacts { mbid: Some("mb-same".into()), length_ms: None, released: Some(1999_0510) }),
+        ]);
+        assert_eq!(pick_born_on_this_day(&[(1, 3), (100, 4)], &facts, 510, 2026), [(1, 7, 1999)]);
     }
 }

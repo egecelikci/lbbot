@@ -88,16 +88,20 @@ const LOCALE_ZONES: [(&str, &[&str]); 32] = [
     ("zh-TW", &["Asia/Taipei"]),
 ];
 
+static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
 /// Every IANA name of the form `Area/City`, plus UTC.
-fn names() -> Vec<String> {
-    let mut v: Vec<String> = jiff::tz::db()
-        .available()
-        .map(|n| n.as_str().to_owned())
-        .filter(|n| n.contains('/') && !n.starts_with("Etc/") && !n.starts_with("SystemV/") && !n.starts_with("US/"))
-        .collect();
-    v.push("UTC".into());
-    v.sort_unstable();
-    v
+fn names() -> &'static [String] {
+    NAMES.get_or_init(|| {
+        let mut v: Vec<String> = jiff::tz::db()
+            .available()
+            .map(|n| n.as_str().to_owned())
+            .filter(|n| n.contains('/') && !n.starts_with("Etc/") && !n.starts_with("SystemV/") && !n.starts_with("US/"))
+            .collect();
+        v.push("UTC".into());
+        v.sort_unstable();
+        v
+    })
 }
 
 /// "new york" → "new_york": IANA names use underscores.
@@ -197,5 +201,23 @@ mod tests {
         assert!(suggest("a", &[]).len() <= 25);
         assert_eq!(label("UTC"), "UTC (UTC+00:00)");
         assert_eq!(label("Asia/Kolkata"), "Asia/Kolkata (UTC+05:30)");
+        assert_eq!(find("west"), None);
+    }
+
+    #[test]
+    fn dst_midnights_and_negative_local_times() {
+        for zone in ["America/Santiago", "America/Havana", "America/New_York", "Australia/Sydney"] {
+            let tz = Tz::new(Some(zone));
+            assert!(tz.is_set(), "{zone}");
+            // Verify midnight starts stay strictly monotonic across a full DST year (2024).
+            let jan1 = 19_723;
+            for d in jan1..jan1 + 366 {
+                assert!(tz.start(d + 1) > tz.start(d), "{zone} day {d}");
+                assert_eq!(tz.day(tz.start(d)), d, "{zone} roundtrip day {d}");
+            }
+        }
+        let ny = Tz::new(Some("America/New_York"));
+        assert_eq!(ny.day(1), -1);
+        assert!(ny.local(1) < 0);
     }
 }

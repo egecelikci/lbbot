@@ -76,7 +76,9 @@ pub fn gaps(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> Vec<(i32,
     let mut best: HashMap<i32, (i64, i64)> = HashMap::new();
     for e in entries {
         let Some(k) = key(e) else { continue };
-        if let Some(prev) = last.insert(k, e.ts) {
+        if let Some(prev) = last.insert(k, e.ts)
+            && e.ts > prev
+        {
             let b = best.entry(k).or_insert((0, 0));
             if e.ts - prev > b.0 {
                 *b = (e.ts - prev, e.ts);
@@ -193,7 +195,12 @@ pub fn comebacks(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, from: i
 pub fn movers(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, from: i64, limit: usize) -> Vec<(i32, usize, Option<usize>, u32)> {
     let before = top(range(entries, i64::MIN, from), &key);
     let rank_before: HashMap<i32, usize> = before.iter().enumerate().map(|(i, (k, _))| (*k, i + 1)).collect();
-    let since: HashMap<i32, u32> = top(range(entries, from, i64::MAX), &key).into_iter().collect();
+    let mut since: HashMap<i32, u32> = HashMap::new();
+    for e in range(entries, from, i64::MAX) {
+        if let Some(k) = key(e) {
+            *since.entry(k).or_default() += 1;
+        }
+    }
     let mut v: Vec<_> = top(entries, &key)
         .into_iter()
         .take(limit)
@@ -203,7 +210,7 @@ pub fn movers(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, from: i64,
             old.is_none_or(|o| o > i + 1).then(|| (k, i + 1, old, since.get(&k).copied().unwrap_or(0)))
         })
         .collect();
-    v.sort_unstable_by_key(|(k, now, old, _)| (Reverse(old.unwrap_or(before.len() + 1).saturating_sub(*now)), *k));
+    v.sort_unstable_by_key(|(k, now, old, _)| (Reverse(old.unwrap_or(before.len() + 1).saturating_sub(*now)), *now, *k));
     v
 }
 
@@ -289,8 +296,8 @@ pub fn underrated(rank: usize, yours: i64, everyone: i64) -> f64 {
 /// The play-weighted average track length of `entries` from the known lengths (ms), and the share of plays that
 /// had one. `None` when no length is known.
 pub fn average_length(entries: &[Entry], length: impl Fn(i32) -> Option<i64>) -> Option<(f64, f64)> {
-    let known: Vec<i64> = entries.iter().filter_map(|e| length(e.recording_key())).collect();
-    (!known.is_empty()).then(|| (known.iter().sum::<i64>() as f64 / known.len() as f64, known.len() as f64 / entries.len() as f64))
+    let (sum, count) = entries.iter().filter_map(|e| length(e.recording_key())).fold((0i64, 0usize), |(s, c), l| (s + l, c + 1));
+    (count > 0).then(|| (sum as f64 / count as f64, count as f64 / entries.len() as f64))
 }
 
 /// Time per key in ms, most first; `length` gives each play's length.
@@ -472,5 +479,28 @@ mod tests {
         let b = HashMap::from([(1, 10)]);
         assert!((affinity(&a, 100, &b, 10) - 0.5).abs() < 1e-9);
         assert!((affinity(&a, 100, &a, 100) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gaps_movers_and_clock_edge_cases() {
+        let key = |x: &Entry| Some(x.track);
+        // Same-second plays must not emit a bogus 0-second gap with ts = 0.
+        assert!(gaps(&[e(100, 1), e(100, 1)], key).is_empty());
+
+        // Empty-before movers ties break by lower current rank (`now`), not lower key id.
+        let h = [e(10, 200), e(11, 200), e(12, 100)];
+        assert_eq!(movers(&h, key, 10, 10), [(200, 1, None, 2), (100, 2, None, 1)]);
+
+        // Tie on climb distance (+1): rank 1 outranks rank 2.
+        let h = [e(1, 1), e(2, 1), e(3, 2), e(4, 3), e(5, 3), e(6, 4), e(10, 2), e(11, 2), e(12, 4), e(13, 4)];
+        // Before 10: #1=1 (2), #2=3 (2), #3=2 (1), #4=4 (1). Now: #1=2 (3), #2=4 (3), #3=1 (2), #4=3 (2).
+        // 2 climbed 3->1 (+2), 4 climbed 4->2 (+2); current rank #1 precedes #2 even if id differs.
+        let m = movers(&h, key, 10, 10);
+        assert_eq!(m[0].0, 2);
+        assert_eq!(m[1].0, 4);
+
+        // Pre-1970 negative local time: UTC 1970-01-01 00:00 (Thu) shifted -5h is Wed (day index 2) 19:00.
+        let grid = clock(&[e(0, 1)], |t| t - 5 * 3600);
+        assert_eq!(grid[2][19], 1);
     }
 }
