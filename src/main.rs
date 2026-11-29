@@ -61,7 +61,8 @@ async fn main() -> Result<()> {
     let app_id = app.id;
     // For a team app, `owner` is a placeholder user; the team owner is the real one.
     let owner = app.team.map(|t| t.owner_user_id).or(app.owner.map(|u| u.id)).map(|id| id.get() as i64);
-    http.interaction(app_id).set_global_commands(&bot::slash_commands()).await?;
+    let user_install = app.integration_types_config.as_ref().is_some_and(|c| c.user.is_some());
+    http.interaction(app_id).set_global_commands(&bot::slash_commands(user_install)).await?;
     // Kept in the code so every deployment shows the same profile text; edits in the Developer Portal are overwritten.
     if let Err(e) = http.update_current_user_application().description(DESCRIPTION).await {
         tracing::warn!(error = ?e, "couldn't set the app description");
@@ -89,7 +90,7 @@ async fn main() -> Result<()> {
         roster_gate: Default::default(),
     });
 
-    let intents = Intents::GUILDS | Intents::GUILD_MEMBERS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
+    let intents = gateway_intents();
     let total = http.gateway().authed().await?.model().await?.shards;
     // Also given at login, so a shard that reconnects shows a status before the next count.
     let presence = UpdatePresencePayload::new(vec![status("/np · lbbot".into())], false, None, Status::Online)?;
@@ -109,6 +110,10 @@ async fn main() -> Result<()> {
             anyhow::bail!("Discord gateway shard stopped");
         }
     }
+}
+
+fn gateway_intents() -> Intents {
+    Intents::GUILDS | Intents::GUILD_MEMBERS | Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES | Intents::MESSAGE_CONTENT
 }
 
 const DESCRIPTION: &str = "Shows what you're listening to and who in your server listens to the same artist, album or track, from your ListenBrainz history. Start with /login.\n\nOpen source: https://github.com/zoltrons/lbbot";
@@ -382,4 +387,11 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn gateway_intents_include_direct_messages() {
+        let intents = gateway_intents();
+        assert!(intents.contains(Intents::DIRECT_MESSAGES));
+        assert!(intents.contains(Intents::GUILD_MESSAGES));
+        assert!(intents.contains(Intents::MESSAGE_CONTENT));
+    }
 }

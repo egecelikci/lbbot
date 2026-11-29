@@ -7,6 +7,7 @@ lbbot is a Discord bot for [ListenBrainz](https://listenbrainz.org), modeled on 
 ## Commands
 
 The default prefix is `,` (so it doesn't clash with fmbot's `.`), and every command also exists as a slash command.
+Personal and global commands also work in direct messages with the bot.
 
 | Command | What it does |
 |---|---|
@@ -51,6 +52,7 @@ After you log in, the bot imports your ListenBrainz export and deletes your toke
 ## Running it
 
 The bot needs the Server Members and Message Content intents, enabled under Bot in the Discord Developer Portal.
+Enable User Install under Installation if you also want slash commands to work in DMs with other users and group DMs.
 
 GitHub Actions publishes an image for linux/arm64 at `ghcr.io/zoltrons/lbbot`. To run it with Postgres on a server:
 
