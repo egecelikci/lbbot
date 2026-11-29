@@ -615,9 +615,8 @@ impl Bot {
                 }
                 Vec::new()
             };
-            let (group, failed) = finish_covers(
-                lb, &self.chart_cache.covers, candidates, next, px, skip_missing, remaining, deadline,
-            ).await;
+            let plan = CoverPlan { px, skip_missing, needed: remaining, deadline };
+            let (group, failed) = finish_covers(lb, &self.chart_cache.covers, candidates, next, plan).await;
             tiles.extend(group);
             covers_unavailable |= failed;
             if tiles.len() == needed || tokio::time::Instant::now() >= deadline {
@@ -1019,10 +1018,18 @@ impl<F> CoverCandidate<F> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CoverPlan {
+    px: u32,
+    skip_missing: bool,
+    needed: usize,
+    deadline: tokio::time::Instant,
+}
+
 async fn cover_round<F: Future<Output = Option<String>>>(
-    lb: &crate::lb::Lb, cache: &CoverCache, candidates: impl Stream<Item = CoverCandidate<F>>,
-    px: u32, skip_missing: bool, needed: usize, deadline: tokio::time::Instant,
+    lb: &crate::lb::Lb, cache: &CoverCache, candidates: impl Stream<Item = CoverCandidate<F>>, plan: CoverPlan,
 ) -> Vec<CoverCandidate<F>> {
+    let CoverPlan { px, skip_missing, needed, deadline } = plan;
     let downloads = candidates.enumerate().map(|(index, mut candidate)| async move {
         if candidate.tile.image.is_none() {
             if let Some(photo) = candidate.photo.take() {
@@ -1078,27 +1085,26 @@ async fn cover_round<F: Future<Output = Option<String>>>(
 
 async fn finish_covers<F: Future<Output = Option<String>>>(
     lb: &crate::lb::Lb, cache: &CoverCache, candidates: Vec<CoverCandidate<F>>,
-    next: impl Future<Output = Vec<CoverCandidate<F>>>,
-    px: u32, skip_missing: bool, needed: usize, deadline: tokio::time::Instant,
+    next: impl Future<Output = Vec<CoverCandidate<F>>>, plan: CoverPlan,
 ) -> (Vec<Tile>, bool) {
     // Advance metadata even while every download slot is busy. Both batches share the same slots.
     let (send, receive) = tokio::sync::oneshot::channel();
     let next_batch = stream::once(async { receive.await.unwrap_or_default() }).flat_map(stream::iter);
     let queue = stream::iter(candidates).chain(next_batch);
     let (mut candidates, _) = tokio::join!(
-        cover_round(lb, cache, queue, px, skip_missing, needed, deadline),
+        cover_round(lb, cache, queue, plan),
         async { let _ = send.send(next.await); },
     );
-    while candidates.iter().any(CoverCandidate::has_fallback) && tokio::time::Instant::now() < deadline {
-        candidates = cover_round(lb, cache, stream::iter(candidates), px, skip_missing, needed, deadline).await;
+    while candidates.iter().any(CoverCandidate::has_fallback) && tokio::time::Instant::now() < plan.deadline {
+        candidates = cover_round(lb, cache, stream::iter(candidates), plan).await;
     }
     let mut unavailable = false;
     let tiles = candidates.into_iter().filter_map(|candidate| {
         if candidate.tile.image.is_none() {
             unavailable |= candidate.failed || candidate.has_fallback();
         }
-        (!skip_missing || candidate.tile.image.is_some()).then_some(candidate.tile)
-    }).take(needed).collect();
+        (!plan.skip_missing || candidate.tile.image.is_some()).then_some(candidate.tile)
+    }).take(plan.needed).collect();
     (tiles, unavailable)
 }
 
@@ -1353,7 +1359,7 @@ mod tests {
         px: u32, skip_missing: bool, needed: usize, deadline: tokio::time::Instant,
     ) -> (Vec<Tile>, bool) {
         let candidates = candidates.into_iter().map(|(tile, photo, covers)| CoverCandidate::new(tile, photo, covers, px)).collect();
-        finish_covers(lb, cache, candidates, std::future::ready(Vec::new()), px, skip_missing, needed, deadline).await
+        finish_covers(lb, cache, candidates, std::future::ready(Vec::new()), CoverPlan { px, skip_missing, needed, deadline }).await
     }
 
 
@@ -1505,8 +1511,9 @@ mod tests {
             vec![candidate("second", 1)]
         };
         let deadline = tokio::time::Instant::now() + COVER_BUDGET;
+        let plan = CoverPlan { px: 250, skip_missing: false, needed: 2, deadline };
         let (tiles, unavailable) = tokio::time::timeout(Duration::from_millis(750),
-            finish_covers(&lb, &cache, first, next, 250, false, 2, deadline),
+            finish_covers(&lb, &cache, first, next, plan),
         ).await?;
         assert!(!unavailable);
         assert_eq!(tiles.into_iter().map(|tile| tile.plays).collect::<Vec<_>>(), [2, 1]);
@@ -1811,10 +1818,10 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut first, _) = listener.accept().await?;
             let mut request = [0; 1024];
-            first.read(&mut request).await?;
+            assert!(first.read(&mut request).await? > 0);
             first.write_all(response).await?;
             let (mut second, _) = listener.accept().await?;
-            second.read(&mut request).await?;
+            assert!(second.read(&mut request).await? > 0);
             let png = swatch(1, 2, 3).encode_png()?;
             let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
             second.write_all(headers.as_bytes()).await?;

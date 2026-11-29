@@ -993,7 +993,7 @@ mod tests {
             unavailable.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n").await?;
             drop(unavailable);
             let (mut first, _) = listener.accept().await?;
-            first.read(&mut request).await?;
+            assert!(first.read(&mut request).await? > 0);
             first.write_all(response((100..1100).collect()).as_bytes()).await?;
             drop(first);
             let (mut second, _) = listener.accept().await?;
