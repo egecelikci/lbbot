@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{Mutex as SyncMutex, atomic::{AtomicUsize, Ordering}},
     time::Duration,
 };
 
@@ -43,14 +43,24 @@ impl std::fmt::Display for ImageFetchError {
 
 impl std::error::Error for ImageFetchError {}
 
+#[derive(Debug)]
+pub(crate) struct RetryableDownload;
+
+impl std::fmt::Display for RetryableDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("temporary export download failure")
+    }
+}
+
+impl std::error::Error for RetryableDownload {}
+
 pub struct Lb {
     http: reqwest::Client,
     base: Url,
     /// Requests left in the current window, and when the window ends.
-    gate: Mutex<Quota>,
+    gate: SyncMutex<Quota>,
     quota_changed: Notify,
     request_interval: Duration,
-    lb_next: Mutex<Instant>,
     commands_waiting: AtomicUsize,
     /// The operator's own LB token (`LB_TOKEN`), for metadata endpoints that require one. Users' tokens
     /// are only used for their own export.
@@ -242,36 +252,48 @@ struct Quota {
     remaining: Option<u32>,
     reset: Instant,
     window: u64,
-    extra_probe: bool,
+    probes: u8,
+    extra_used: bool,
+    next: Instant,
 }
 
 impl Quota {
-    fn reserve(&mut self, now: Instant, prio: Prio) -> Option<u64> {
+    fn new(now: Instant) -> Self {
+        Self { remaining: None, reset: now, window: 0, probes: 0, extra_used: false, next: now }
+    }
+
+    fn reserve(&mut self, now: Instant, prio: Prio) -> Option<(u64, bool)> {
         if now >= self.reset {
             self.window += 1;
             self.remaining = None;
-            self.extra_probe = false;
+            self.probes = 1;
+            self.extra_used = false;
             self.reset = now + Duration::from_secs(10);
-            return Some(self.window);
+            return Some((self.window, true));
         }
         // A second request can discover quota if the first is slow. Only commands get this slot.
-        if self.remaining.is_none() && !self.extra_probe && prio == Prio::Command {
-            self.extra_probe = true;
-            return Some(self.window);
+        if self.remaining.is_none() && !self.extra_used && prio == Prio::Command {
+            self.extra_used = true;
+            self.probes += 1;
+            return Some((self.window, true));
         }
         let remaining = self.remaining.as_mut()?;
         *remaining = remaining.checked_sub(1)?;
-        Some(self.window)
+        Some((self.window, false))
     }
 
     fn rate_limited(&mut self, reset: Instant) {
         self.remaining = Some(0);
+        self.probes = 0;
         self.reset = self.reset.max(reset);
     }
 
-    fn release_failed_probe(&mut self, window: u64, retry_at: Instant) -> bool {
-        // Only release the sole probe for this window. Another probe may still report quota.
-        if self.window != window || self.remaining.is_some() || self.extra_probe {
+    fn release_probe(&mut self, window: u64, retry_at: Instant) -> bool {
+        if self.window != window || self.remaining.is_some() || self.probes == 0 {
+            return false;
+        }
+        self.probes -= 1;
+        if self.probes > 0 {
             return false;
         }
         // During cooldown neither the main nor the extra command probe may start.
@@ -280,14 +302,46 @@ impl Quota {
         true
     }
 
-    fn observe(&mut self, window: u64, remaining: u32, reset: Instant) {
+    fn observe(&mut self, window: u64, remaining: u32, reset: Instant, is_probe: bool) {
         if window == self.window {
+            if is_probe {
+                self.probes = self.probes.saturating_sub(1);
+            }
             self.reset = if self.remaining.is_none() { reset } else { self.reset.max(reset) };
             // The first response may not account for the other probe yet.
             self.remaining = Some(match self.remaining {
-                None => remaining.saturating_sub(u32::from(self.extra_probe)),
+                None => remaining.saturating_sub(u32::from(self.probes)),
                 Some(reserved) => reserved.min(remaining),
             });
+        }
+    }
+}
+
+/// Releases an in-flight probe slot if the caller cancels before headers arrive.
+struct ProbeGuard<'a> {
+    gate: &'a SyncMutex<Quota>,
+    changed: &'a Notify,
+    window: u64,
+    armed: bool,
+}
+
+impl<'a> ProbeGuard<'a> {
+    fn new(gate: &'a SyncMutex<Quota>, changed: &'a Notify, window: u64, armed: bool) -> Self {
+        Self { gate, changed, window, armed }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut gate) = self.gate.lock()
+            && gate.release_probe(self.window, Instant::now() + Duration::from_secs(1))
+        {
+            self.changed.notify_waiters();
         }
     }
 }
@@ -300,6 +354,52 @@ impl Drop for Waiting<'_> {
     }
 }
 
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(v4));
+            }
+            let s0 = v6.segments()[0];
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn is_public_url(url: &Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    let lower = host.to_ascii_lowercase();
+    lower != "localhost" && !lower.ends_with(".localhost") && !lower.ends_with(".local") && !lower.ends_with(".internal")
+}
+
+async fn read_body(mut resp: Response, max_bytes: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(resp.content_length().unwrap_or(0) <= max_bytes as u64, "response exceeds {max_bytes} bytes");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(chunk.len() <= max_bytes - bytes.len(), "response exceeds {max_bytes} bytes");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 impl Lb {
     pub fn new(service_token: String) -> Self {
         Self::with_base(API, service_token)
@@ -309,12 +409,22 @@ impl Lb {
         let http = reqwest::Client::builder()
             // MusicBrainz asks for a contact address in the User-Agent.
             .user_agent(concat!("lbbot/", env!("CARGO_PKG_VERSION"), " ( https://github.com/zoltrons/lbbot )"))
-            .timeout(Duration::from_secs(30))
+            // Keep default request timeout under the 15s scheduled refresh budget so hung calls record a transport failure.
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("too many redirects")
+                } else if !cfg!(test) && !is_public_url(attempt.url()) {
+                    attempt.error("blocked redirect target")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .expect("reqwest client");
         let base = Url::parse(base).expect("valid base url");
         let request_interval = if cfg!(test) && base.scheme() == "http" { Duration::ZERO } else { Duration::from_secs(1) };
-        Self { http, base, request_interval, lb_next: Mutex::new(Instant::now()), gate: Mutex::new(Quota { remaining: None, reset: Instant::now(), window: 0, extra_probe: false }), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
+        Self { http, base, request_interval, gate: SyncMutex::new(Quota::new(Instant::now())), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
     }
 
     /// Path segments are encoded one by one: MusicBrainz usernames can contain `/`, `?` and `#`.
@@ -352,50 +462,52 @@ impl Lb {
                 self.commands_waiting.fetch_add(1, Ordering::Relaxed);
                 Waiting(&self.commands_waiting)
             });
-            let window = loop {
-                let changed = self.quota_changed.notified();
-                let mut gate = self.gate.lock().await;
+            let (window, is_probe) = loop {
                 if prio == Prio::Background && self.commands_waiting.load(Ordering::Relaxed) > 0 {
-                    drop(gate);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                let now = Instant::now();
-                let mut next = self.lb_next.lock().await;
-                if now < *next {
-                    let at = *next;
-                    drop(next);
-                    drop(gate);
-                    tokio::time::sleep_until(at).await;
-                    continue;
-                }
-                if let Some(window) = gate.reserve(now, prio) {
-                    *next = now + self.request_interval;
-                    break window;
-                }
-                drop(next);
-                let until = gate.reset;
-                drop(gate);
-                tokio::select! {
-                    _ = changed => {}
-                    _ = tokio::time::sleep_until(until) => {}
+                let changed = self.quota_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let step = {
+                    let mut gate = self.gate.lock().unwrap();
+                    let now = Instant::now();
+                    if now < gate.next {
+                        Err(Ok(gate.next))
+                    } else if let Some((window, is_probe)) = gate.reserve(now, prio) {
+                        gate.next = now + self.request_interval;
+                        Ok((window, is_probe))
+                    } else {
+                        Err(Err(gate.reset))
+                    }
+                };
+                match step {
+                    Ok(slot) => break slot,
+                    Err(Ok(at)) => tokio::time::sleep_until(at).await,
+                    Err(Err(until)) => tokio::select! {
+                        _ = &mut changed => {}
+                        _ = tokio::time::sleep_until(until) => {}
+                    },
                 }
             };
             drop(waiting);
+            let mut probe = ProbeGuard::new(&self.gate, &self.quota_changed, window, is_probe);
             let resp = req.try_clone().context("request not cloneable")?.send().await;
+            probe.disarm();
             let resp = match resp {
                 Ok(r) => r,
                 Err(e) => {
                     let connect_failed = e.is_connect();
-                    if connect_failed || e.is_request() || e.is_timeout() {
-                        *last_failure = Some(RequestFailure::Transport);
+                    *last_failure = Some(RequestFailure::Transport);
+                    if is_probe {
                         let retry_at = Instant::now() + if connect_failed {
                             Duration::ZERO
                         } else {
                             // The server may have received the request even though no headers came back.
                             Duration::from_secs(1)
                         };
-                        if self.gate.lock().await.release_failed_probe(window, retry_at) {
+                        if self.gate.lock().unwrap().release_probe(window, retry_at) {
                             self.quota_changed.notify_waiters();
                         }
                     }
@@ -415,9 +527,9 @@ impl Lb {
                 let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
                 Some(header("x-ratelimit-reset")?.saturating_sub(epoch))
             }).unwrap_or(10);
-            let reset = Instant::now() + Duration::from_secs(reset_in.max(1));
+            let reset = Instant::now() + Duration::from_secs(reset_in.clamp(1, 60));
             if status == StatusCode::TOO_MANY_REQUESTS {
-                self.gate.lock().await.rate_limited(reset);
+                self.gate.lock().unwrap().rate_limited(reset);
                 self.quota_changed.notify_waiters();
                 if attempt + 1 == attempts {
                     return Ok(resp);
@@ -425,7 +537,7 @@ impl Lb {
                 continue;
             }
             let remaining = header("x-ratelimit-remaining").unwrap_or(1).min(u64::from(u32::MAX)) as u32;
-            self.gate.lock().await.observe(window, remaining, reset);
+            self.gate.lock().unwrap().observe(window, remaining, reset, is_probe);
             self.quota_changed.notify_waiters();
             match status {
                 s if s.is_server_error() && attempt + 1 < attempts => {
@@ -453,21 +565,25 @@ impl Lb {
                 return Ok(Value::Null);
             }
             if let Err(error) = resp.error_for_status_ref() {
-                let detail = resp.text().await.ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                let detail = read_body(resp, 64 << 10).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
                 let detail = detail.as_ref().and_then(|body| body["error"].as_str()).unwrap_or("unknown error");
                 return Err(error).context(format!("listenbrainz {status}: {detail}"));
             }
-            let text = resp.text().await?;
-            match serde_json::from_str::<Value>(&text) {
+            let bytes = read_body(resp, 16 << 20).await?;
+            match serde_json::from_slice::<Value>(&bytes) {
                 Ok(body) if status.is_success() => return Ok(body),
                 Ok(body) => bail!("listenbrainz {status}: {}", body["error"].as_str().unwrap_or("unknown error")),
                 // The bot protection in front of LB sometimes returns a "Verifying your browser" HTML page with 200; it is temporary.
                 // HTML with an error status (502 etc.) was already retried in `send`, so it isn't retried here.
                 Err(_) if status.is_success() && attempt < 3 => {
+                    *last_failure = Some(RequestFailure::Transport);
                     tracing::warn!(%status, attempt, "listenbrainz returned non-json (bot check page?), retrying");
                     tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
                 }
-                Err(e) => return Err(e).context(format!("listenbrainz {status} returned non-json")),
+                Err(e) => {
+                    *last_failure = Some(RequestFailure::Transport);
+                    return Err(e).context(format!("listenbrainz {status} returned non-json"));
+                }
             }
         }
         unreachable!("last attempt returns")
@@ -498,7 +614,11 @@ impl Lb {
     }
 
     pub(crate) async fn image_bytes(&self, url: &str, max_bytes: usize) -> Result<(String, Vec<u8>), ImageFetchError> {
-        let mut resp = self.http.get(url).send().await?.error_for_status()?;
+        let parsed = Url::parse(url).map_err(|e| ImageFetchError::Invalid(e.into()))?;
+        if !cfg!(test) && !is_public_url(&parsed) {
+            return Err(ImageFetchError::Invalid(anyhow::anyhow!("blocked cover url {url}")));
+        }
+        let mut resp = self.http.get(parsed).send().await?.error_for_status()?;
         let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default()
             .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
         if kind == "text/html" {
@@ -545,8 +665,8 @@ impl Lb {
         &self, user: &str, query: &[(&str, i64)], prio: Prio, last_failure: &mut Option<RequestFailure>,
     ) -> Result<Vec<Listen>> {
         let req = self.req_query(Method::GET, &["1", "user", user, "listens"], query, None);
-        let body = self.json_tracking_failure(req, prio, last_failure).await?;
-        let listens: Vec<Listen> = serde_json::from_value(body["payload"]["listens"].clone())?;
+        let mut body = self.json_tracking_failure(req, prio, last_failure).await?;
+        let listens: Vec<Listen> = serde_json::from_value(body["payload"]["listens"].take())?;
         anyhow::ensure!(listens.len() <= PAGE && listens.iter().all(|listen| listen.listened_at >= 1.0),
             "invalid listen page");
         Ok(listens)
@@ -575,7 +695,7 @@ impl Lb {
         Ok(first(&body).transpose()?.map(|(t, m)| (t, false, m)))
     }
 
-    /// MusicBrainz mapping from names (same fields as `mbid_mapping`); an empty object when nothing is found.
+    /// MusicBrainz mapping from names (same fields as `mbid_mapping`); an empty or mismatched result becomes `Null`.
     pub async fn lookup(&self, artist: &str, recording: &str, release: Option<&str>) -> Result<Value> {
         let Some(release) = lookup_release(artist, recording, release) else { return Ok(Value::Null) };
         let mut url = self.url(&["1", "metadata", "lookup", ""], &[]);
@@ -584,8 +704,17 @@ impl Lb {
             url.query_pairs_mut().append_pair("release_name", r);
         }
         let req = self.http.get(url).header("Authorization", format!("Token {}", self.service_token));
-        let result = self.json(req, Prio::Command).await?;
+        let mut result = self.json(req, Prio::Command).await?;
         anyhow::ensure!(result.is_object(), "lookup: expected a result object");
+        if result["recording_mbid"].is_null() {
+            return Ok(result);
+        }
+        if uuid(&result["recording_mbid"]).is_none() || !lookup_artist_matches(artist, &result) {
+            return Ok(Value::Null);
+        }
+        if result["artist_mbids"].get(0).is_some_and(|v| uuid(v).is_none()) {
+            result["artist_mbids"] = Value::Null;
+        }
         Ok(result)
     }
 
@@ -620,10 +749,12 @@ impl Lb {
         let resp = self.http.get(url).send().await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            bail!("musicbrainz {status}: {}", body.chars().take(200).collect::<String>());
+            let body = read_body(resp, 64 << 10).await.unwrap_or_default();
+            let text = String::from_utf8_lossy(&body);
+            bail!("musicbrainz {status}: {}", text.chars().take(200).collect::<String>());
         }
-        Ok(resp.json().await?)
+        let bytes = read_body(resp, 2 << 20).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// First reliable result of a MusicBrainz search (`entity`: artist, release-group…).
@@ -647,10 +778,14 @@ impl Lb {
         if !resp.status().is_success() {
             bail!("itunes search {}", resp.status());
         }
-        let body: Value = resp.json().await?;
+        let body: Value = serde_json::from_slice(&read_body(resp, 2 << 20).await?)?;
         let hit = &body["results"][0];
         let (Some(name), Some(page)) = (hit["artistName"].as_str(), hit["artistLinkUrl"].as_str()) else { return Ok(None) };
         if name.to_lowercase() != artist.to_lowercase() {
+            return Ok(None);
+        }
+        let Ok(page_url) = Url::parse(page) else { return Ok(None) };
+        if page_url.scheme() != "https" || !matches!(page_url.host_str(), Some("music.apple.com" | "itunes.apple.com")) {
             return Ok(None);
         }
         self.page_photo(page).await
@@ -658,11 +793,15 @@ impl Lb {
 
     /// Photo of an Apple Music or Tidal artist page (`og:image`); their APIs don't return photos.
     pub async fn page_photo(&self, page: &str) -> Result<Option<String>> {
-        let resp = self.http.get(page).send().await?;
+        let url = Url::parse(page)?;
+        anyhow::ensure!(cfg!(test) || is_public_url(&url), "blocked artist page {page}");
+        let resp = self.http.get(url).send().await?;
         if !resp.status().is_success() {
             bail!("artist page {page}: {}", resp.status());
         }
-        Ok(og_image(&resp.text().await?).and_then(|img| artist_photo(&img)))
+        let bytes = read_body(resp, 2 << 20).await?;
+        let html = String::from_utf8_lossy(&bytes);
+        Ok(og_image(&html).and_then(|img| artist_photo(&img)))
     }
 
     /// The release the track's ListenBrainz page shows (including `caa_id` and `caa_release_mbid`). A lookup or the
@@ -731,15 +870,7 @@ impl Lb {
                 out[i] = r.clone();
                 continue;
             }
-            let credit = artist_key(r["artist_credit_name"].as_str().unwrap_or_default()).to_lowercase();
-            let name = items[i].0.to_lowercase();
-            // The whole credit, or the first of several credited artists followed by a separator (a word one, or a
-            // sign after a space such as " × " or " / "): "Eden & X", "Eden × X" and "Earth, Wind & Fire with X"
-            // match; "Edenbridge", "Eden Project", "Eden's Crew" and "Florence and the Machine" don't.
-            let several = r["artist_mbids"].as_array().is_some_and(|a| a.len() > 1);
-            let sign = |rest: &str| rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with(|c: char| !c.is_alphanumeric());
-            let first = |rest: &str| SEPARATORS.iter().any(|s| rest.starts_with(s)) || sign(rest);
-            if credit == name || (several && credit.strip_prefix(&name).is_some_and(first)) {
+            if lookup_artist_matches(items[i].0, r) {
                 out[i] = r.clone();
             }
         }
@@ -821,7 +952,8 @@ impl Lb {
                 if !status.is_success() {
                     failure = Some(RequestFailure::Http(status));
                 }
-                Ok::<Export, anyhow::Error>(response.error_for_status()?.json().await?)
+                let bytes = read_body(response.error_for_status()?, 1 << 20).await?;
+                Ok::<Export, anyhow::Error>(serde_json::from_slice(&bytes)?)
             }.await;
             match result {
                 Ok(created) => return Ok(created.export_id),
@@ -850,8 +982,7 @@ impl Lb {
     pub async fn export_status(&self, token: &str, id: i64) -> Result<Export> {
         let id = id.to_string();
         let req = self.req(Method::GET, &["1", "export", &id], Some(token));
-        let response = self.send(req, Prio::Background, &mut None).await?.error_for_status()?;
-        Ok(response.json().await?)
+        Ok(serde_json::from_value(self.json(req, Prio::Background).await?)?)
     }
 
     /// Streams the archive to a file without holding it in memory.
@@ -859,9 +990,11 @@ impl Lb {
         let id = id.to_string();
         let req = self.req(Method::GET, &["1", "export", &id, "download"], Some(token)).timeout(Duration::from_secs(1800));
         let mut resp = self.send_with_attempts(req, Prio::Background, &mut None, 1).await?.error_for_status()?;
-        let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("")
+            .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if !resp.status().is_success() || !kind.starts_with("application/zip") {
-            bail!("export download failed: {} ({kind})", resp.status());
+            let err = anyhow::anyhow!("export download failed: {} ({kind})", resp.status());
+            return Err(if kind == "text/html" { err.context(RetryableDownload) } else { err });
         }
         const MAX_EXPORT_BYTES: u64 = 512 << 20;
         anyhow::ensure!(resp.content_length().unwrap_or(0) <= MAX_EXPORT_BYTES, "export exceeds 512 MiB");
@@ -913,10 +1046,37 @@ pub(crate) fn decode_cover(kind: &str, bytes: &[u8]) -> Result<resvg::tiny_skia:
 
 /// The `og:image` URL in an HTML page.
 fn og_image(html: &str) -> Option<String> {
-    let tag = &html[html.find(r#"property="og:image""#)?..];
-    let start = tag.find(r#"content=""#)? + r#"content=""#.len();
-    let img = &tag[start..start + tag[start..].find('"')?];
-    img.starts_with("https://").then(|| img.to_owned())
+    let mut rest = html;
+    while let Some(i) = rest.find('<') {
+        rest = &rest[i + 1..];
+        let Some(end) = rest.find('>') else { break };
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+        if !tag.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("meta"))
+            || !tag.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace())
+        {
+            continue;
+        }
+        if !tag.contains(r#"property="og:image""#) && !tag.contains("property='og:image'") {
+            continue;
+        }
+        let img = ["content=\"", "content='"].into_iter().find_map(|pat| {
+            let start = tag.find(pat)? + pat.len();
+            let quote = pat.as_bytes()[pat.len() - 1] as char;
+            Some(&tag[start..start + tag[start..].find(quote)?])
+        });
+        if let Some(img) = img.filter(|img| img.starts_with("https://")) {
+            return Some(img.to_owned());
+        }
+    }
+    None
+}
+
+fn is_mzstatic_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|h| h == "mzstatic.com" || h.ends_with(".mzstatic.com"))
 }
 
 /// Pages with photos in a MusicBrainz artist record, in order of preference: Apple Music (1200px), Tidal (750px).
@@ -929,10 +1089,16 @@ pub fn photo_pages(artist: &Value) -> Vec<String> {
 /// Artist photo from a page's `og:image`. The Apple thumbnail is turned into a 1200x1200 square; Tidal's is
 /// already square (nothing above 750px). Any other URL (e.g. a generic logo) gives `None`, falling back to the album cover.
 fn artist_photo(img: &str) -> Option<String> {
-    if img.starts_with("https://resources.tidal.com/images/") {
+    let url = Url::parse(img).ok()?;
+    if url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str() == Some("resources.tidal.com")
+        && url.path().starts_with("/images/")
+    {
         return Some(img.to_owned());
     }
-    if !(img.contains(".mzstatic.com/") && img.contains("/image/thumb/")) {
+    if !(is_mzstatic_url(&url) && url.path().contains("/image/thumb/")) {
         return None;
     }
     let (base, _) = img.rsplit_once('/')?;
@@ -942,8 +1108,19 @@ fn artist_photo(img: &str) -> Option<String> {
 /// Title link when no id is found: a ListenBrainz search (`search_type`: artist, album, track).
 pub fn search_url(search_type: &str, term: &str) -> String {
     let mut url = Url::parse("https://listenbrainz.org/search/").expect("static url");
-    url.query_pairs_mut().append_pair("search_term", term).append_pair("search_type", search_type);
+    let term: String = term.chars().take(120).collect();
+    url.query_pairs_mut().append_pair("search_term", &term).append_pair("search_type", search_type);
     url.into()
+}
+
+/// Whether the lookup credit matches `artist` (whole credit, or the first of several credited artists).
+fn lookup_artist_matches(artist: &str, r: &Value) -> bool {
+    let credit = artist_key(r["artist_credit_name"].as_str().unwrap_or_default()).to_lowercase();
+    let name = artist_key(artist).to_lowercase();
+    let several = r["artist_mbids"].as_array().is_some_and(|a| a.len() > 1);
+    let sign = |rest: &str| rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with(|c: char| !c.is_alphanumeric());
+    let first = |rest: &str| SEPARATORS.iter().any(|s| rest.starts_with(s)) || sign(rest);
+    credit == name || (several && credit.strip_prefix(&name).is_some_and(first))
 }
 
 /// Main (first) artist of a multi-artist credit: "A feat. B", "A & B", "A, B", "A x B" → "A". Unchanged without a separator.
@@ -982,16 +1159,16 @@ pub fn thumb(url: &str, px: u32) -> String {
         return format!("{head}-{}{tail}", if px <= 250 { 250 } else { 500 });
     }
     match url.strip_suffix("/1200x1200cc.jpg") {
-        Some(base) if url.contains(".mzstatic.com/") => format!("{base}/{px}x{px}cc.jpg"),
+        Some(base) if Url::parse(url).ok().is_some_and(|u| is_mzstatic_url(&u)) => format!("{base}/{px}x{px}cc.jpg"),
         _ => url.to_owned(),
     }
 }
 
 /// 1200px cover URL from an object with `caa_id` + `caa_release_mbid`; otherwise the front cover of `release_mbid`.
 pub fn cover_url(v: &Value) -> Option<String> {
-    match (v["caa_release_mbid"].as_str(), v["caa_id"].as_i64()) {
+    match (uuid(&v["caa_release_mbid"]), v["caa_id"].as_i64().filter(|&id| id >= 0)) {
         (Some(mbid), Some(id)) => Some(format!("https://coverartarchive.org/release/{mbid}/{id}-1200.jpg")),
-        _ => v["release_mbid"].as_str().map(|mbid| format!("https://coverartarchive.org/release/{mbid}/front-1200")),
+        _ => uuid(&v["release_mbid"]).map(|mbid| format!("https://coverartarchive.org/release/{mbid}/front-1200")),
     }
 }
 
@@ -1013,7 +1190,7 @@ impl From<&Value> for RecordingFacts {
 }
 
 /// "1994-08-22" → 19940822, "1994-08" → 19940800, "1994" → 19940000.
-pub fn date_number(s: &str) -> Option<i32> {
+fn date_number(s: &str) -> Option<i32> {
     let mut parts = s.split('-').map(|p| p.parse::<i32>().ok());
     let y = parts.next()??;
     let m = parts.next().unwrap_or(Some(0))?;
@@ -1068,28 +1245,42 @@ pub fn profile_url(user: &str) -> String {
 pub(crate) mod tests {
     #[test]
     fn cover_urls() {
-        let caa = serde_json::json!({"caa_release_mbid": "r1", "caa_id": 5, "release_mbid": "r2"});
-        assert_eq!(super::cover_url(&caa).unwrap(), "https://coverartarchive.org/release/r1/5-1200.jpg");
-        let rel = serde_json::json!({"release_mbid": "r2"});
-        assert_eq!(super::cover_url(&rel).unwrap(), "https://coverartarchive.org/release/r2/front-1200");
+        let (r1, r2) = ("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
+        let caa = serde_json::json!({"caa_release_mbid": r1, "caa_id": 5, "release_mbid": r2});
+        assert_eq!(super::cover_url(&caa).unwrap(), format!("https://coverartarchive.org/release/{r1}/5-1200.jpg"));
+        let rel = serde_json::json!({"release_mbid": r2});
+        assert_eq!(super::cover_url(&rel).unwrap(), format!("https://coverartarchive.org/release/{r2}/front-1200"));
+        assert!(super::cover_url(&serde_json::json!({"caa_release_mbid": "bad", "caa_id": 5, "release_mbid": "../etc"})).is_none());
+        assert!(super::cover_url(&serde_json::json!({"caa_release_mbid": r1, "caa_id": -1})).is_none());
         assert!(super::cover_url(&serde_json::json!({})).is_none());
         assert_eq!(super::thumb("https://coverartarchive.org/release/a-1200b/5-1200.jpg", 300), "https://coverartarchive.org/release/a-1200b/5-500.jpg");
         assert_eq!(super::thumb("https://coverartarchive.org/release-group/r/front-1200", 200), "https://coverartarchive.org/release-group/r/front-250");
         assert_eq!(super::thumb("https://is1.mzstatic.com/image/thumb/x/1200x1200cc.jpg", 300), "https://is1.mzstatic.com/image/thumb/x/300x300cc.jpg");
+        assert_eq!(super::thumb("https://evil.example/.mzstatic.com/1200x1200cc.jpg", 300), "https://evil.example/.mzstatic.com/1200x1200cc.jpg");
         assert_eq!(super::thumb("https://resources.tidal.com/images/a/750x750.jpg", 300), "https://resources.tidal.com/images/a/750x750.jpg");
         let html = r#"<meta property="og:image" content="https://is1.mzstatic.com/x/a.png/1200x630cw.png">"#;
         assert_eq!(super::og_image(html).unwrap(), "https://is1.mzstatic.com/x/a.png/1200x630cw.png");
+        let reversed = r#"<meta content="https://is1.mzstatic.com/x/b.png" property="og:image">"#;
+        assert_eq!(super::og_image(reversed).unwrap(), "https://is1.mzstatic.com/x/b.png");
+        let cross_tag = r#"<meta property="og:image"><meta content="https://is1.mzstatic.com/wrong.png">"#;
+        assert!(super::og_image(cross_tag).is_none());
         assert!(super::og_image("<meta>").is_none());
         assert_eq!(super::artist_photo("https://is1.mzstatic.com/image/thumb/x/a.png/1200x630cw.png").unwrap(), "https://is1.mzstatic.com/image/thumb/x/a.png/1200x1200cc.jpg");
+        assert!(super::artist_photo("https://169.254.169.254/.mzstatic.com/image/thumb/a/b").is_none());
         assert!(super::artist_photo("https://music.apple.com/assets/meta/apple-music.png").is_none());
         let tidal = "https://resources.tidal.com/images/7b/93/750x750.jpg";
         assert_eq!(super::artist_photo(tidal).unwrap(), tidal);
+        assert!(super::is_public_url(&super::Url::parse("https://coverartarchive.org/release/x").unwrap()));
+        for blocked in ["http://coverartarchive.org/x", "https://127.0.0.1/x", "https://169.254.169.254/latest", "https://[::1]/x", "https://localhost/x", "https://db.local/x"] {
+            assert!(!super::is_public_url(&super::Url::parse(blocked).unwrap()), "{blocked}");
+        }
         let mb = serde_json::json!({"relations": [
             {"url": {"resource": "https://tidal.com/artist/2"}},
             {"url": {"resource": "https://itunes.apple.com/us/artist/id1"}},
             {"url": {"resource": "https://music.apple.com/us/artist/1"}}]});
         assert_eq!(super::photo_pages(&mb), ["https://music.apple.com/us/artist/1", "https://tidal.com/artist/2"]);
         assert_eq!(super::search_url("artist", "a b"), "https://listenbrainz.org/search/?search_term=a+b&search_type=artist");
+        assert!(super::search_url("track", &"ä".repeat(500)).len() <= 1200);
         assert_eq!(super::main_artist("Travis Scott feat. Drake"), "Travis Scott");
         assert_eq!(super::main_artist("Şebnem Ferah & Teoman"), "Şebnem Ferah");
         assert_eq!(super::main_artist("Rosalía, The Weeknd"), "Rosalía");
@@ -1262,33 +1453,50 @@ pub(crate) mod tests {
 
         let now = tokio::time::Instant::now();
         let retry_at = now + std::time::Duration::from_secs(1);
-        let mut quota = super::Quota { remaining: None, reset: now, window: 0, extra_probe: false };
-        let window = quota.reserve(now, Background).unwrap();
-        assert!(quota.release_failed_probe(window, retry_at));
+        let mut quota = super::Quota::new(now);
+        let (window, is_probe) = quota.reserve(now, Background).unwrap();
+        assert!(is_probe);
+        assert!(quota.release_probe(window, retry_at));
         assert_eq!(quota.reserve(now, Command), None);
         assert_eq!(quota.reserve(now, Background), None);
-        assert_eq!(quota.reserve(retry_at, Background), Some(window + 1));
+        assert_eq!(quota.reserve(retry_at, Background), Some((window + 1, true)));
+    }
+
+    #[test]
+    fn double_probe_failure_cools_down_without_a_ten_second_blackout() {
+        use super::Prio::{Background, Command};
+
+        let now = tokio::time::Instant::now();
+        let retry_at = now + std::time::Duration::from_secs(1);
+        let mut quota = super::Quota::new(now);
+        let (w1, p1) = quota.reserve(now, Background).unwrap();
+        let (w2, p2) = quota.reserve(now, Command).unwrap();
+        assert!((p1 && p2) && w1 == w2);
+        assert!(!quota.release_probe(w1, now), "second probe still in flight");
+        assert!(quota.release_probe(w2, retry_at), "last failed probe opens cooldown");
+        assert!(quota.reserve(now, Command).is_none());
+        assert_eq!(quota.reserve(retry_at, Command), Some((w1 + 1, true)));
     }
 
     #[test]
     fn quota_reserves_parallel_slots_and_ignores_old_responses() {
         let now = tokio::time::Instant::now();
         let limit = now + std::time::Duration::from_secs(1);
-        let mut quota = super::Quota { remaining: None, reset: now, window: 0, extra_probe: false };
-        let window = quota.reserve(now, super::Prio::Command).unwrap();
-        assert_eq!(quota.reserve(now, super::Prio::Command), Some(window));
-        assert!(!quota.release_failed_probe(window, now), "the other probe can still report quota");
+        let mut quota = super::Quota::new(now);
+        let (window, p1) = quota.reserve(now, super::Prio::Command).unwrap();
+        assert_eq!(quota.reserve(now, super::Prio::Command), Some((window, true)));
         assert!(quota.reserve(now, super::Prio::Command).is_none());
-        quota.observe(window, 3, limit);
-        assert_eq!(quota.reserve(now, super::Prio::Command), Some(window));
-        assert_eq!(quota.reserve(now, super::Prio::Command), Some(window));
-        quota.observe(window, 2, limit);
+        quota.observe(window, 3, limit, p1);
+        assert_eq!(quota.reserve(now, super::Prio::Command), Some((window, false)));
+        assert_eq!(quota.reserve(now, super::Prio::Command), Some((window, false)));
         assert!(quota.reserve(now, super::Prio::Command).is_none());
-        let next = quota.reserve(limit, super::Prio::Command).unwrap();
-        quota.observe(window, 10, limit);
+        quota.observe(window, 2, limit, true);
+        assert!(quota.reserve(now, super::Prio::Command).is_none());
+        let (next, p3) = quota.reserve(limit, super::Prio::Command).unwrap();
+        quota.observe(window, 10, limit, false);
         assert!(quota.reserve(limit, super::Prio::Background).is_none());
-        quota.observe(next, 1, limit + std::time::Duration::from_secs(1));
-        assert_eq!(quota.reserve(limit, super::Prio::Command), Some(next));
+        quota.observe(next, 1, limit + std::time::Duration::from_secs(1), p3);
+        assert_eq!(quota.reserve(limit, super::Prio::Command), Some((next, false)));
     }
 
     #[test]
@@ -1297,17 +1505,81 @@ pub(crate) mod tests {
         use super::Prio::Command;
 
         let now = tokio::time::Instant::now();
-        let mut quota = super::Quota { remaining: None, reset: now, window: 0, extra_probe: false };
-        let old = quota.reserve(now, Command).unwrap();
+        let mut quota = super::Quota::new(now);
+        let (old, _) = quota.reserve(now, Command).unwrap();
         let next = now + Duration::from_secs(10);
-        let current = quota.reserve(next, Command).unwrap();
+        let (current, p) = quota.reserve(next, Command).unwrap();
         assert_ne!(old, current);
-        quota.observe(current, 20, next + Duration::from_secs(1));
+        quota.observe(current, 20, next + Duration::from_secs(1), p);
         let retry_at = next + Duration::from_secs(5);
         quota.rate_limited(retry_at);
-        quota.observe(current, 25, next + Duration::from_secs(1));
+        quota.observe(current, 25, next + Duration::from_secs(1), false);
         assert!(quota.reserve(next + Duration::from_secs(1), Command).is_none());
         assert!(quota.reserve(retry_at, Command).is_some());
+    }
+
+    #[tokio::test]
+    async fn canceled_probe_releases_the_window_immediately() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (seen_first, first_arrived) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await?;
+            let mut req = [0; 1024];
+            assert!(first.read(&mut req).await? > 0);
+            let _ = seen_first.send(());
+            // Hold the first probe open until the caller times out, then answer the replacement probe.
+            let (mut second, _) = listener.accept().await?;
+            assert!(second.read(&mut req).await? > 0);
+            let resp = format!("HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 10\r\nx-ratelimit-reset-in: 1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{COUNT}", COUNT.len());
+            second.write_all(resp.as_bytes()).await?;
+            anyhow::Ok(())
+        });
+        let lb = std::sync::Arc::new(super::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let first = tokio::spawn({
+            let lb = lb.clone();
+            async move { tokio::time::timeout(std::time::Duration::from_millis(80), lb.listen_count("slow", super::Prio::Background)).await }
+        });
+        first_arrived.await?;
+        assert!(first.await?.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), lb.listen_count("after", super::Prio::Command)).await??, 5);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn extreme_reset_header_is_clamped() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut req = [0; 1024];
+            assert!(sock.read(&mut req).await? > 0);
+            let resp = format!("HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset-in: 999999999999999999\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{COUNT}", COUNT.len());
+            sock.write_all(resp.as_bytes()).await?;
+            anyhow::Ok(())
+        });
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        assert_eq!(lb.listen_count("x", super::Prio::Command).await?, 5);
+        let reset = lb.gate.lock().unwrap().reset;
+        assert!(reset - tokio::time::Instant::now() <= std::time::Duration::from_secs(61));
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_lookup_rejects_mismatched_artist_credit() -> anyhow::Result<()> {
+        const WRONG: &str = r#"{"artist_credit_name":"Edenbridge","artist_mbids":["8f6bd1e4-fbe1-4f50-aa9b-94c450ec0f11"],"recording_mbid":"e97f805a-ab48-4c52-855e-07049142113d"}"#;
+        let (addr, server) = fake_lb(&[(200, 10, WRONG)]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        assert_eq!(lb.lookup("Eden", "Wake Up", None).await?, serde_json::Value::Null);
+        server.await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1496,10 +1768,11 @@ pub(crate) mod tests {
 
     #[test]
     fn featured_candidates_need_a_cover() {
+        let (r1, r2, r3) = ("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003");
         let listens = serde_json::json!({"payload": {"listens": [
-            {"track_metadata": {"artist_name": "A", "release_name": "X", "mbid_mapping": {"caa_id": 7, "caa_release_mbid": "r1", "release_group_mbid": "g1"}}},
-            {"track_metadata": {"artist_name": "A", "release_name": "X", "mbid_mapping": {"caa_id": 7, "caa_release_mbid": "r1"}}},
-            {"track_metadata": {"artist_name": "B", "release_name": "Y", "mbid_mapping": {"release_mbid": "r2"}}},
+            {"track_metadata": {"artist_name": "A", "release_name": "X", "mbid_mapping": {"caa_id": 7, "caa_release_mbid": r1, "release_group_mbid": "g1"}}},
+            {"track_metadata": {"artist_name": "A", "release_name": "X", "mbid_mapping": {"caa_id": 7, "caa_release_mbid": r1}}},
+            {"track_metadata": {"artist_name": "B", "release_name": "Y", "mbid_mapping": {"release_mbid": r2}}},
             {"track_metadata": {"artist_name": "C", "track_name": "Z"}},
         ]}});
         let album = |g: &str, r: &str, id: i64, label: &str| super::FeaturedAlbum {
@@ -1507,11 +1780,11 @@ pub(crate) mod tests {
             cover: format!("https://coverartarchive.org/release/{r}/{id}-1200.jpg"),
             label: label.into(),
         };
-        assert_eq!(super::featured_candidates(&listens), [album("g1", "r1", 7, "X - A")]);
+        assert_eq!(super::featured_candidates(&listens), [album("g1", r1, 7, "X - A")]);
         let stats = serde_json::json!({"payload": {"release_groups": [
-            {"artist_name": "P", "release_group_name": "Q", "caa_id": 9, "caa_release_mbid": "r3", "release_group_mbid": "g3"},
+            {"artist_name": "P", "release_group_name": "Q", "caa_id": 9, "caa_release_mbid": r3, "release_group_mbid": "g3"},
         ]}});
-        assert_eq!(super::featured_candidates(&stats), [album("g3", "r3", 9, "Q - P")]);
+        assert_eq!(super::featured_candidates(&stats), [album("g3", r3, 9, "Q - P")]);
         assert!(super::featured_candidates(&serde_json::Value::Null).is_empty());
     }
 

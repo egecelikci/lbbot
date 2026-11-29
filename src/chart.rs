@@ -1935,8 +1935,9 @@ mod tests {
 
     #[test]
     fn album_cover_and_filter_use_the_matched_group_when_titles_collide() {
-        let lookup = serde_json::json!({"release_name": "Same Title", "release_group_mbid": "original", "release_mbid": "r1"});
-        let page = serde_json::json!({"name": "Same Title (Deluxe Edition)", "release_group_mbid": "remake", "release_mbid": "r2"});
+        let (r1, r2) = ("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
+        let lookup = serde_json::json!({"release_name": "Same Title", "release_group_mbid": "original", "release_mbid": r1});
+        let page = serde_json::json!({"name": "Same Title (Deluxe Edition)", "release_group_mbid": "remake", "release_mbid": r2});
         let groups = HashMap::from([
             ("original".into(), serde_json::json!({"date": "1999"})),
             ("remake".into(), serde_json::json!({"date": "2024"})),
@@ -1944,7 +1945,7 @@ mod tests {
         let (group, covers) = chart_covers(Kind::Album, Some("Same Title"), &lookup, &page, &groups);
         assert_eq!(group, Some("original"));
         assert!(covers[1].is_none());
-        assert!(covers[2].as_deref().unwrap().contains("/r1/"));
+        assert!(covers[2].as_deref().unwrap().contains(&format!("/{r1}/")));
         assert!(keep(&parse(Kind::Album, "r:1999").0, group.and_then(|id| groups.get(id)), false));
         assert_eq!(chart_album_group(Kind::Track, Some("Same Title"), &lookup, &page).2, Some("remake"));
     }

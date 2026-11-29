@@ -1058,7 +1058,7 @@ mod tests {
             let result = tokio::time::timeout(
                 super::SCHEDULED_FETCH_LIMIT + std::time::Duration::from_secs(2), ingest.update(&user, prio),
             ).await?;
-            assert!(matches!(result?, super::Refresh::TimedOut { added: 0, last_failure: None }));
+            assert!(matches!(result?, super::Refresh::TimedOut { added: 0, last_failure: Some(crate::lb::RequestFailure::Transport) }));
         }
         tokio::time::timeout(super::COMMAND_FETCH_LIMIT, server).await???;
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
