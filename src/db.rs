@@ -26,17 +26,13 @@ pub struct User {
     /// Only set between /login and the end of the first index.
     pub lb_token: Option<Vec<u8>>,
     pub last_ts: i64,
+    pub export_boundary_verified: bool,
     pub listens: i32,
-    count_offset: i32,
+    pub export_id: Option<i64>,
+    pub export_requested_at: Option<i64>,
     pub indexed: bool,
     /// IANA time zone name; `None` = UTC.
     pub tz: Option<String>,
-}
-
-impl User {
-    pub fn count_offset(&self) -> i64 {
-        i64::from(self.count_offset.max(0))
-    }
 }
 
 /// What the stats commands know about a track (see migration 0005).
@@ -155,7 +151,7 @@ impl Db {
                 if !old.lb_name.eq_ignore_ascii_case(lb_name) {
                     clear_listening_data(&mut tx, old.id).await?;
                 }
-                sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3, indexed = false WHERE id = $1")
+                sqlx::query("UPDATE users SET lb_name = $2, lb_token = $3, indexed = false, export_id = NULL, export_requested_at = NULL WHERE id = $1")
                     .bind(old.id).bind(lb_name).bind(&token).execute(&mut *tx).await?;
                 old.id
             }
@@ -214,7 +210,7 @@ impl Db {
         sqlx::query("INSERT INTO artists (name) SELECT * FROM unnest($1::text[]) ON CONFLICT DO NOTHING")
             .bind(&artist_names).execute(&self.0).await?;
         let artists: HashMap<String, i32> = sqlx::query_as(
-            "SELECT x, a.id FROM unnest($1::text[]) x JOIN artists a ON lower(a.name) = lower(x)",
+            "SELECT x, a.id FROM unnest($1::text[]) x JOIN artists a ON a.base_id IS NULL AND lower(a.name) = lower(x)",
         )
         .bind(&artist_names).fetch_all(&self.0).await?.into_iter().collect();
 
@@ -231,18 +227,69 @@ impl Db {
             tracing::warn!(error = ?e, "storing mapping ids failed");
         }
 
+        let artist_ids = self.intern_identities("artists", listens.iter().filter_map(|l| {
+            l.track_metadata.artist_mbid.as_deref().map(|mbid| (artist_of(l), mbid))
+        })).await?;
+        let track_ids = self.intern_identities("tracks", listens.iter().filter_map(|l| {
+            let m = &l.track_metadata;
+            m.recording_mbid.as_deref().map(|mbid| (tracks[&(artist_of(l), m.track_name.clone())], mbid))
+        })).await?;
+
+        let lengths: std::collections::BTreeMap<i32, i32> = listens.iter().filter_map(|l| {
+            let m = &l.track_metadata;
+            let base = tracks[&(artist_of(l), m.track_name.clone())];
+            Some((*track_ids.get(&(base, m.recording_mbid.clone()?))?, m.length_ms?))
+        }).collect();
+        if !lengths.is_empty() {
+            let (ids, lengths): (Vec<_>, Vec<_>) = lengths.into_iter().unzip();
+            sqlx::query("UPDATE tracks t SET length_ms = x.len
+                         FROM unnest($1::int[], $2::int[]) x(id, len) WHERE t.id = x.id AND t.length_ms IS NULL")
+                .bind(ids).bind(lengths).execute(&self.0).await?;
+        }
         Ok(listens
             .iter()
             .map(|l| {
                 let a = artist_of(l);
                 let m = &l.track_metadata;
+                let identity = |ids: &HashMap<(i32, String), i32>, base, mbid: &Option<String>| {
+                    mbid.as_ref().and_then(|m| ids.get(&(base, m.clone()))).copied().unwrap_or(0)
+                };
+                let track = tracks[&(a, m.track_name.clone())];
                 Entry {
                     ts: l.listened_at as i64,
-                    track: tracks[&(a, m.track_name.clone())],
+                    track,
                     album: m.release_name.as_ref().and_then(|n| albums.get(&(a, n.clone()))).copied().unwrap_or(0),
+                    recording: identity(&track_ids, track, &m.recording_mbid),
+                    artist: identity(&artist_ids, a, &m.artist_mbid),
+                    source: l.recording_msid.as_deref().filter(|s| !s.is_empty()).map_or(0, |msid| {
+                        u64::from_le_bytes(blake3::hash(msid.as_bytes()).as_bytes()[..8].try_into().unwrap()).max(1)
+                    }),
                 }
             })
             .collect())
+    }
+
+    async fn intern_identities<'a>(
+        &self, table: &str, pairs: impl Iterator<Item = (i32, &'a str)>,
+    ) -> Result<HashMap<(i32, String), i32>> {
+        let set: HashSet<_> = pairs.collect();
+        if set.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (ids, mbids): (Vec<_>, Vec<_>) = set.into_iter().unzip();
+        let extra = if table == "tracks" { ", artist_id" } else { "" };
+        let select_extra = if table == "tracks" { ", t.artist_id" } else { "" };
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (base_id, mbid, name{extra})
+             SELECT x.id, x.mbid::uuid, t.name{select_extra}
+             FROM unnest($1::int[], $2::text[]) x(id, mbid) JOIN {table} t ON t.id = x.id
+             ORDER BY x.id, x.mbid ON CONFLICT DO NOTHING"
+        ))).bind(&ids).bind(&mbids).execute(&self.0).await?;
+        let rows: Vec<(i32, String, i32)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT t.base_id, t.mbid::text, t.id FROM unnest($1::int[], $2::text[]) x(id, mbid)
+             JOIN {table} t ON t.base_id = x.id AND t.mbid = x.mbid::uuid"
+        ))).bind(&ids).bind(&mbids).fetch_all(&self.0).await?;
+        Ok(rows.into_iter().map(|(base, mbid, id)| ((base, mbid), id)).collect())
     }
 
     /// MusicBrainz ids and lengths that came with the listens, for entities that don't have them yet. A track that
@@ -294,22 +341,33 @@ impl Db {
     }
 
     pub async fn artist_mbids(&self, ids: &[i32]) -> Result<HashMap<i32, String>> {
-        Ok(sqlx::query_as("SELECT id, mbid::text FROM artists WHERE id = ANY($1) AND mbid IS NOT NULL")
+        Ok(sqlx::query_as("SELECT a.id, a.mbid::text FROM artists a WHERE a.id = ANY($1) AND a.mbid IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid)")
             .bind(ids).fetch_all(&self.0).await?.into_iter().collect())
     }
 
     pub async fn track_facts(&self, ids: &[i32]) -> Result<HashMap<i32, TrackFacts>> {
         type Row = (i32, Option<String>, Option<i32>, Option<i32>);
-        let rows: Vec<Row> = sqlx::query_as("SELECT id, mbid::text, length_ms, released FROM tracks WHERE id = ANY($1)").bind(ids).fetch_all(&self.0).await?;
+        let rows: Vec<Row> = sqlx::query_as("SELECT t.id,
+                    CASE WHEN v.conflict THEN NULL ELSE t.mbid::text END,
+                    CASE WHEN v.conflict THEN NULL ELSE t.length_ms END,
+                    CASE WHEN v.conflict OR (t.mbid IS NULL AND t.lookup_retry_after > now()) THEN 0 ELSE t.released END
+             FROM tracks t CROSS JOIN LATERAL (
+                 SELECT EXISTS (SELECT 1 FROM tracks v WHERE v.base_id = t.id AND v.mbid IS DISTINCT FROM t.mbid) AS conflict
+             ) v WHERE t.id = ANY($1)").bind(ids).fetch_all(&self.0).await?;
         Ok(rows.into_iter().map(|(id, mbid, length_ms, released)| (id, TrackFacts { mbid, length_ms, released })).collect())
     }
 
-    /// Results of name lookups for tracks without an id: the id when one was found, else the track is marked as
-    /// looked up (`released` = 0), so it isn't looked up again.
+    pub async fn retry_track_lookups_later(&self, ids: &[i32]) -> Result<()> {
+        sqlx::query("UPDATE tracks SET lookup_retry_after = now() + interval '1 day' WHERE id = ANY($1) AND mbid IS NULL")
+            .bind(ids).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// Record successful name lookups and clear any previous retry delay.
     pub async fn set_track_mbids(&self, ids: &[i32], mbids: &[Option<String>]) -> Result<()> {
         sqlx::query(
-            "UPDATE tracks t SET mbid = x.m::uuid, released = CASE WHEN x.m IS NULL THEN 0 END,
-                 length_ms = CASE WHEN x.m IS NULL THEN coalesce(t.length_ms, 0) ELSE t.length_ms END
+            "UPDATE tracks t SET mbid = x.m::uuid, released = NULL, lookup_retry_after = NULL
              FROM unnest($1::int[], $2::text[]) x(id, m) WHERE t.id = x.id AND t.mbid IS NULL",
         )
         .bind(ids).bind(mbids).execute(&self.0).await?;
@@ -329,22 +387,57 @@ impl Db {
         Ok(())
     }
 
-    /// Each artist's most played track across the bot, the key for a name lookup of the artist.
-    pub async fn artist_top_tracks(&self, artists: &[i32]) -> Result<HashMap<i32, i32>> {
+    /// The most played track that fits the lookup contract for each eligible artist.
+    pub async fn artist_lookup_tracks(&self, artists: &[i32]) -> Result<HashMap<i32, i32>> {
         Ok(sqlx::query_as(
             "SELECT DISTINCT ON (t.artist_id) t.artist_id, t.id FROM tracks t JOIN user_tracks c ON c.track_id = t.id
-             WHERE t.artist_id = ANY($1) GROUP BY t.artist_id, t.id ORDER BY t.artist_id, sum(c.plays) DESC, t.id",
+             JOIN artists a ON a.id = t.artist_id
+             WHERE t.artist_id = ANY($1) AND a.mbid IS NULL AND
+                 length(a.name) + length(t.name) <= $2 AND btrim(a.name) <> '' AND btrim(t.name) <> '' AND
+                 (a.lookup_retry_after IS NULL OR a.lookup_retry_after <= now())
+             GROUP BY t.artist_id, t.id ORDER BY t.artist_id, sum(c.plays) DESC, t.id",
         )
-        .bind(artists).fetch_all(&self.0).await?.into_iter().collect())
+        .bind(artists).bind(crate::lb::MAX_LOOKUP_CHARS).fetch_all(&self.0).await?.into_iter().collect())
+    }
+
+    pub async fn retry_artist_lookups_later(&self, ids: &[i32]) -> Result<()> {
+        sqlx::query("UPDATE artists SET lookup_retry_after = now() + interval '1 day'
+                     WHERE id = ANY($1) AND mbid IS NULL")
+            .bind(ids).execute(&self.0).await?;
+        Ok(())
     }
 
     /// The server's most played artists, from the members' counters: (artist, plays).
-    pub async fn server_top_artists(&self, guild: i64, limit: i64) -> Result<Vec<(i32, i64)>> {
+    pub async fn server_artist_counts(&self, guild: i64) -> Result<Vec<(i32, i64)>> {
         Ok(sqlx::query_as(
-            "SELECT c.artist_id, sum(c.plays)::bigint FROM user_artists c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
-             GROUP BY c.artist_id ORDER BY 2 DESC, 1 LIMIT $2",
+            "WITH exact AS (
+                 SELECT c.artist_id, sum(c.plays)::bigint AS plays
+                 FROM guild_members gm JOIN user_artist_identities c ON c.user_id = gm.user_id
+                 WHERE gm.guild_hash = $1 GROUP BY c.artist_id
+             ), named AS (
+                 SELECT c.artist_id, sum(c.plays)::bigint AS plays
+                 FROM guild_members gm JOIN user_artists c ON c.user_id = gm.user_id
+                 WHERE gm.guild_hash = $1 GROUP BY c.artist_id
+             ), known AS (
+                 SELECT a.base_id, sum(e.plays)::bigint AS plays
+                 FROM exact e JOIN artists a ON a.id = e.artist_id GROUP BY a.base_id
+             ), totals AS (
+                 SELECT artist_id, plays FROM exact
+                 UNION ALL
+                 SELECT n.artist_id, n.plays - coalesce(k.plays, 0)
+                 FROM named n LEFT JOIN known k ON k.base_id = n.artist_id
+                 WHERE n.plays > coalesce(k.plays, 0)
+             ), resolved AS (
+                 SELECT t.*, CASE WHEN NOT EXISTS (
+                     SELECT 1 FROM artists v WHERE v.base_id = a.id AND v.mbid <> a.mbid
+                 ) THEN a.mbid END AS mbid
+                 FROM totals t JOIN artists a ON a.id = t.artist_id
+             )
+             SELECT min(artist_id), sum(plays)::bigint FROM resolved
+             GROUP BY mbid, CASE WHEN mbid IS NULL THEN artist_id END
+             ORDER BY 2 DESC, 1",
         )
-        .bind(self.1.id(guild)).bind(limit).fetch_all(&self.0).await?)
+        .bind(self.1.id(guild)).fetch_all(&self.0).await?)
     }
 
     pub async fn set_tz(&self, user_id: i32, tz: Option<&str>) -> Result<()> {
@@ -375,42 +468,135 @@ impl Db {
         let set: HashSet<(i32, &str)> = pairs.collect();
         let (ids, names): (Vec<i32>, Vec<&str>) = set.into_iter().unzip();
         sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (artist_id, name) SELECT * FROM unnest($1::int[], $2::text[]) ON CONFLICT DO NOTHING"
+            "INSERT INTO {table} (artist_id, name) SELECT * FROM unnest($1::int[], $2::text[]) ORDER BY 1, 2 ON CONFLICT DO NOTHING"
         )))
         .bind(&ids).bind(&names).execute(&self.0).await?;
+        let base_only = if table == "tracks" { " AND t.base_id IS NULL" } else { "" };
         let rows: Vec<(i32, String, i32)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT x.a, x.n, t.id FROM unnest($1::int[], $2::text[]) x(a, n)
-             JOIN {table} t ON t.artist_id = x.a AND lower(t.name) = lower(x.n)"
+             JOIN {table} t ON t.artist_id = x.a AND lower(t.name) = lower(x.n){base_only}"
         )))
         .bind(&ids).bind(&names).fetch_all(&self.0).await?;
         Ok(rows.into_iter().map(|(a, n, id)| ((a, n), id)).collect())
     }
 
-    /// Adds new listens (all after `last_ts`) to the history and counters. `replace` = delete the old data first.
-    pub async fn store(&self, user_id: i32, mut entries: Vec<Entry>, replace: bool) -> Result<()> {
-        entries.sort_unstable_by_key(|e| e.ts);
+    pub async fn begin_export_request(&self, user_id: i32) -> Result<()> {
+        sqlx::query("UPDATE users SET export_requested_at =
+            coalesce(export_requested_at, extract(epoch FROM clock_timestamp())::bigint - 1)
+            WHERE id = $1")
+            .bind(user_id).execute(&self.0).await?;
+        Ok(())
+    }
+
+    pub async fn set_export_id(&self, user_id: i32, export_id: Option<i64>) -> Result<()> {
+        sqlx::query("UPDATE users SET export_id = $2, export_requested_at = NULL WHERE id = $1")
+            .bind(user_id).bind(export_id).execute(&self.0).await?;
+        Ok(())
+    }
+
+    pub async fn begin_import(&self, user_id: i32) -> Result<Tx<'static>> {
         let mut tx = self.0.begin().await?;
         sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(user_id).fetch_one(&mut *tx).await?;
-        if replace {
-            clear_listening_data(&mut tx, user_id).await?;
-        }
-        if entries.is_empty() {
-            return Ok(tx.commit().await?);
-        }
+        clear_listening_data(&mut tx, user_id).await?;
+        Ok(tx)
+    }
 
+    /// Appends a bounded page set, reconciling overlap with the last stored second.
+    pub async fn append_listens(&self, user_id: i32, entries: Vec<Entry>) -> Result<usize> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(user_id).fetch_one(&mut *tx).await?;
+        let added = Self::write_listens(&mut tx, user_id, entries, true).await?;
+        tx.commit().await?;
+        Ok(added)
+    }
+
+    #[cfg(test)]
+    pub async fn store(&self, user_id: i32, entries: Vec<Entry>, replace: bool) -> Result<()> {
+        if replace {
+            let mut tx = self.begin_import(user_id).await?;
+            Self::write_listens(&mut tx, user_id, entries, false).await?;
+            tx.commit().await?;
+        } else {
+            self.append_listens(user_id, entries).await?;
+        }
+        Ok(())
+    }
+
+    /// The caller holds the user's row lock. Export batches are ordered and already disjoint.
+    pub async fn write_listens(tx: &mut Tx<'_>, user_id: i32, mut entries: Vec<Entry>, overlap: bool) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        entries.sort_by_key(|e| e.ts);
         // Open the last chunk and write it back together with the new listens.
         let last: Option<(i32, Vec<u8>)> =
             sqlx::query_as("SELECT seq, data FROM history WHERE user_id = $1 ORDER BY seq DESC LIMIT 1")
-                .bind(user_id).fetch_optional(&mut *tx).await?;
+                .bind(user_id).fetch_optional(&mut **tx).await?;
         let (seq, mut pending) = match last {
             Some((seq, data)) => (seq, history::decode(&data)?),
             None => (0, Vec::new()),
         };
-        // Delta encoding needs ascending order; listens at a time that is already stored are dropped.
         let newest_stored = pending.last().map_or(i64::MIN, |e| e.ts);
-        entries.retain(|e| e.ts > newest_stored);
+        if overlap {
+            let mut sources = HashMap::<u64, Vec<(i32, i32)>>::new();
+            let mut names = HashMap::<(i32, i32, bool), usize>::new();
+            if entries[0].ts <= newest_stored {
+                let mut previous = seq;
+                let mut edge = &pending;
+                let mut older;
+                loop {
+                    for e in edge.iter().rev().take_while(|e| e.ts == newest_stored) {
+                        if e.source != 0 {
+                            sources.entry(e.source).or_default().push((e.track, e.album));
+                        }
+                        *names.entry((e.track, e.album, e.source != 0)).or_default() += 1;
+                    }
+                    if previous == 0 || edge.first().is_none_or(|e| e.ts < newest_stored) {
+                        break;
+                    }
+                    previous -= 1;
+                    let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
+                        .bind(user_id).bind(previous).fetch_one(&mut **tx).await?;
+                    older = history::decode(&data)?;
+                    edge = &older;
+                }
+            }
+            // Prefer stable MSIDs. Legacy rows without one can still be matched by name and occurrence.
+            let mut unmatched = Vec::new();
+            for e in entries {
+                if e.ts > newest_stored {
+                    unmatched.push(e);
+                } else if e.ts == newest_stored {
+                    let matched = (e.source != 0).then(|| sources.get_mut(&e.source)).flatten().and_then(Vec::pop);
+                    if let Some((track, album)) = matched {
+                        // A mapping can change the names after import. Consume the stored names.
+                        *names.get_mut(&(track, album, true)).expect("stored source has names") -= 1;
+                    } else {
+                        unmatched.push(e);
+                    }
+                }
+            }
+            unmatched.retain(|e| {
+                if e.ts != newest_stored {
+                    return true;
+                }
+                for known in [false, true] {
+                    if known && e.source != 0 {
+                        break;
+                    }
+                    if let Some(count) = names.get_mut(&(e.track, e.album, known)) && *count > 0 {
+                        *count -= 1;
+                        return false;
+                    }
+                }
+                true
+            });
+            entries = unmatched;
+        } else {
+            anyhow::ensure!(entries[0].ts >= newest_stored, "export listens are out of order");
+        }
         if entries.is_empty() {
-            return Ok(tx.commit().await?);
+            return Ok(0);
         }
         pending.extend_from_slice(&entries);
         let chunks = tokio::task::spawn_blocking(move || pending.chunks(CHUNK).map(history::encode).collect::<Vec<_>>()).await?;
@@ -419,19 +605,26 @@ impl Db {
             sqlx::query("INSERT INTO history (user_id, seq, data)
                          SELECT $1, $2 + ord::int - 1, data FROM unnest($3::bytea[]) WITH ORDINALITY AS x(data, ord)
                          ON CONFLICT (user_id, seq) DO UPDATE SET data = EXCLUDED.data")
-                .bind(user_id).bind(start).bind(chunks).execute(&mut *tx).await?;
+                .bind(user_id).bind(start).bind(chunks).execute(&mut **tx).await?;
         }
 
         let mut tracks: HashMap<i32, i32> = HashMap::new();
         let mut albums: HashMap<i32, i32> = HashMap::new();
+        let mut identities: HashMap<i32, i32> = HashMap::new();
         for e in &entries {
             *tracks.entry(e.track).or_default() += 1;
+            if e.artist != 0 {
+                *identities.entry(e.artist).or_default() += 1;
+            }
             if e.album != 0 {
                 *albums.entry(e.album).or_default() += 1;
             }
         }
-        bump(&mut tx, "user_tracks", "track_id", user_id, &tracks).await?;
-        bump(&mut tx, "user_albums", "album_id", user_id, &albums).await?;
+        bump(tx, "user_tracks", "track_id", user_id, &tracks).await?;
+        bump(tx, "user_albums", "album_id", user_id, &albums).await?;
+        if !identities.is_empty() {
+            bump(tx, "user_artist_identities", "artist_id", user_id, &identities).await?;
+        }
         let track_ids: Vec<i32> = tracks.keys().copied().collect();
         let track_plays: Vec<i32> = track_ids.iter().map(|t| tracks[t]).collect();
         sqlx::query(
@@ -440,20 +633,27 @@ impl Db {
              GROUP BY t.artist_id
              ON CONFLICT (artist_id, user_id) DO UPDATE SET plays = user_artists.plays + EXCLUDED.plays",
         )
-        .bind(user_id).bind(&track_ids).bind(&track_plays).execute(&mut *tx).await?;
+        .bind(user_id).bind(&track_ids).bind(&track_plays).execute(&mut **tx).await?;
 
         let newest = entries.last().map(|e| e.ts).unwrap_or(0);
-        sqlx::query("UPDATE users SET last_ts = greatest(last_ts, $2), listens = listens + $3 WHERE id = $1")
-            .bind(user_id).bind(newest).bind(entries.len() as i32).execute(&mut *tx).await?;
-        Ok(tx.commit().await?)
+        sqlx::query("UPDATE users SET last_ts = greatest(last_ts, $2), listens = listens + $3,
+                export_boundary_verified = export_boundary_verified AND last_ts >= $2 WHERE id = $1")
+            .bind(user_id).bind(newest).bind(entries.len() as i32).execute(&mut **tx).await?;
+        Ok(entries.len())
     }
 
-    /// `count_offset`: the lasting difference between LB's count and what we store.
-    pub async fn finish_index(&self, user_id: i32, lb_count: Option<i64>) -> Result<()> {
-        // The token was only needed for the export; the bot keeps no user credentials after this.
-        sqlx::query("UPDATE users SET indexed = true, count_offset = greatest(0, $2 - listens), lb_token = NULL WHERE id = $1")
-            .bind(user_id).bind(lb_count.map(i32::try_from).transpose()?).execute(&self.0).await?;
+    pub async fn complete_import(tx: &mut Tx<'_>, user_id: i32, verified_boundary: bool) -> Result<()> {
+        sqlx::query("UPDATE users SET indexed = true, count_offset = 0, lb_token = NULL, export_id = NULL, export_requested_at = NULL,
+                            export_boundary_verified = $2 WHERE id = $1")
+            .bind(user_id).bind(verified_boundary).execute(&mut **tx).await?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn finish_index(&self, user_id: i32, _lb_count: Option<i64>) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        Self::complete_import(&mut tx, user_id, false).await?;
+        Ok(tx.commit().await?)
     }
 
     /// Artist id for `artist`; for an album or track, the id of the (artist, name) pair.
@@ -464,13 +664,14 @@ impl Db {
         let name = name.as_deref();
         let row = match (kind, name) {
             (Kind::Artist, _) => {
-                sqlx::query_as("SELECT id, name FROM artists WHERE lower(name) = lower($1)").bind(artist).fetch_optional(&self.0).await?
+                sqlx::query_as("SELECT id, name FROM artists WHERE base_id IS NULL AND lower(name) = lower($1)").bind(artist).fetch_optional(&self.0).await?
             }
             (Kind::Album | Kind::Track, Some(name)) => {
                 let table = if matches!(kind, Kind::Album) { "albums" } else { "tracks" };
+                let base_only = if kind == Kind::Track { " AND t.base_id IS NULL" } else { "" };
                 sqlx::query_as(AssertSqlSafe(format!(
                     "SELECT t.id, a.name || ' - ' || t.name FROM {table} t JOIN artists a ON a.id = t.artist_id
-                     WHERE lower(a.name) = lower($1) AND t.artist_id = a.id AND lower(t.name) = lower($2)"
+                     WHERE a.base_id IS NULL AND lower(a.name) = lower($1) AND lower(t.name) = lower($2){base_only}"
                 )))
                 .bind(artist).bind(name).fetch_optional(&self.0).await?
             }
@@ -722,9 +923,10 @@ async fn bump(tx: &mut Tx<'_>, table: &str, col: &str, user_id: i32, counts: &Ha
 async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
     sqlx::query("DELETE FROM user_tracks WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_albums WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM user_artist_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_artists WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM history WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
-    sqlx::query("UPDATE users SET listens = 0, last_ts = 0, count_offset = 0, obscurity = NULL WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("UPDATE users SET listens = 0, last_ts = 0, count_offset = 0, obscurity = NULL, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -821,7 +1023,7 @@ mod tests {
         assert_eq!(db.user(a).await?.last_ts, 300);
         assert_eq!(db.user(a).await?.listens, 3, "duplicate timestamp must not be counted");
         db.finish_index(a, Some(5)).await?;
-        assert_eq!(db.user(a).await?.count_offset, 2);
+        assert!(db.user(a).await?.indexed);
         assert_eq!(db.user(a).await?.lb_token, None, "the token is deleted once the first index is done");
         // Only users who listened in the last 30 days get the background refresh.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
@@ -910,7 +1112,6 @@ mod tests {
         assert!(db.history(&first, None).await?.is_none());
         assert_eq!(db.history(&db.user(id).await?, None).await?, Some(history.clone()));
         assert!(db.indexed_account(&first).await?.is_none());
-        assert_eq!(db.user(id).await?.count_offset(), 0);
         db.delete_user(id).await?;
         assert!(db.store(id, history, false).await.is_err());
         assert!(db.history(&first, None).await?.is_none());
@@ -918,6 +1119,91 @@ mod tests {
     }
 
     /// Ids and lengths that come with listens are kept; lookups and facts fill in the rest. Needs Postgres.
+    #[tokio::test]
+    async fn name_counters_and_exact_identities_survive_the_same_second() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(402, "exact-identities", "token").await?;
+        db.add_members(402, &[(402, "Exact".into())]).await?;
+        let mapped = |n: u32| Listen {
+            listened_at: 100.0 + f64::from(n) / 10.0,
+            recording_msid: Some(format!("source-{n}")),
+            track_metadata: crate::lb::TrackMetadata {
+                artist_name: "Exact Namesakes".into(),
+                track_name: "Same title".into(),
+                artist_mbid: Some(format!("35a89430-bac3-4172-9c87-{n:012x}")),
+                recording_mbid: Some(format!("3cc2a71a-9376-4c4e-8563-{n:012x}")),
+                ..Default::default()
+            },
+        };
+        let entries = db.intern(&[mapped(1), mapped(2)]).await?;
+        assert_eq!(entries[0].track, entries[1].track);
+        assert_ne!(entries[0].recording_key(), entries[1].recording_key());
+        assert_ne!(entries[0].artist, entries[1].artist);
+        db.store(id, vec![entries[0]], true).await?;
+        assert_eq!(db.append_listens(id, entries.clone()).await?, 1);
+        assert_eq!(db.append_listens(id, entries.clone()).await?, 0);
+        let user = db.user(id).await?;
+        assert_eq!(db.history(&user, None).await?.unwrap(), entries);
+        assert_eq!(db.plays(Kind::Track, entries[0].track, id, false).await?, 2);
+        assert!(db.track_facts(&[entries[0].track]).await?[&entries[0].track].mbid.is_none());
+        assert_eq!(db.server_artist_counts(402).await?, [(entries[0].artist.min(entries[1].artist), 1), (entries[0].artist.max(entries[1].artist), 1)]);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn artist_rankings_merge_legacy_and_exact_rows_before_limiting() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(405, "merged-ranking", "token").await?;
+        db.add_members(405, &[(405, "Merged".into())]).await?;
+        let branded = format!("Merged Artist {}", std::process::id());
+        let other = format!("Other Artist {}", std::process::id());
+        let mut first = listen(100, &branded, "Song", None);
+        first.track_metadata.artist_mbid = Some("bafcac03-4635-4b1c-86ef-9842b41dbf7d".into());
+        let mut second = listen(100, &other, "Other", None);
+        second.track_metadata.artist_mbid = Some("2758e04b-16f9-491e-b653-2ac5aa1ceb8c".into());
+        let exact = db.intern(&[first, second]).await?;
+        let old = Entry { artist: 0, ..exact[0] };
+        let entries = [vec![old; 30], vec![exact[0]; 20], vec![exact[1]; 40]].concat();
+        db.store(id, entries, true).await?;
+        let named = db.find(Kind::Artist, &branded, None).await?.unwrap().0;
+        assert_eq!(db.server_artist_counts(405).await?.first(), Some(&(named, 50)));
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        assert_eq!(bot.ranked_artists(vec![(exact[1].artist, 40), (named, 30), (exact[0].artist, 20)], 1).await?.0, [(named, 50)]);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_ranking_resolves_aliases_before_selecting_the_winner() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(406, "ranking-alias", "token").await?;
+        db.add_members(406, &[(406, "Alias".into())]).await?;
+        let alias = format!("Artist Alias {}", std::process::id());
+        let mbid = "bafcac03-4635-4b1c-86ef-9842b41dbf7d";
+        let mut artist = listen(100, "Ranked Artist", "Song", None);
+        artist.track_metadata.artist_mbid = Some(mbid.into());
+        let mut other = listen(100, "Ranked Other", "Other", None);
+        other.track_metadata.artist_mbid = Some("2758e04b-16f9-491e-b653-2ac5aa1ceb8c".into());
+        let entries = db.intern(&[artist, other, listen(100, &alias, "Another Song", None)]).await?;
+        db.store(id, [vec![entries[0]; 30], vec![entries[1]; 40], vec![entries[2]; 20]].concat(), true).await?;
+        let candidates = db.server_artist_counts(406).await?;
+        assert_eq!(candidates[0], (entries[1].artist, 40));
+        let response: &'static str = format!(r#"[{{"index":0,"artist_credit_name":"{alias}","artist_mbids":["{mbid}"],"recording_mbid":"d08a3fd4-93c4-49fc-b3ac-827c543124c0"}}]"#).leak();
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, response)]))).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
+        let bot = crate::meta::tests::bot(db.clone(), lb);
+        let (ranked, mbids) = bot.ranked_artists(candidates, 1).await?;
+        assert_eq!(ranked, [(entries[0].artist, 50)]);
+        assert_eq!(mbids[&ranked[0].0], mbid);
+        assert_eq!(server.await?.len(), 1);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn mapping_facts_and_settings() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
@@ -948,7 +1234,8 @@ mod tests {
 
         // A lookup that finds nothing marks the track as looked up; one that finds an id leaves its facts to fetch.
         let found = "13dd61c7-0000-4000-8000-000000000001";
-        db.set_track_mbids(&[tune, lone], &[None, Some(found.into())]).await?;
+        db.retry_track_lookups_later(&[tune]).await?;
+        db.set_track_mbids(&[lone], &[Some(found.into())]).await?;
         db.set_track_facts(&[song], &[crate::lb::RecordingFacts { length_ms: 200_000, released: 19_940_822 }]).await?;
         // A late answer for the same track doesn't replace what is known.
         db.set_track_facts(&[song], &[crate::lb::RecordingFacts::default()]).await?;
@@ -957,8 +1244,10 @@ mod tests {
         assert_eq!(facts[&tune], TrackFacts { mbid: None, length_ms: Some(180_000), released: Some(0) });
         assert_eq!(facts[&lone], TrackFacts { mbid: Some(found.into()), length_ms: None, released: None });
 
-        assert_eq!(db.artist_top_tracks(&[o]).await?[&o], tune, "two plays beat one");
-        assert_eq!(db.server_top_artists(210, 5).await?, [(o, 3), (a, 1)]);
+        assert_eq!(db.artist_lookup_tracks(&[o]).await?[&o], tune, "two plays beat one");
+        let exact = db.history(&db.user(u).await?, None).await?.unwrap()[0].artist;
+        assert_ne!(a, exact);
+        assert_eq!(db.server_artist_counts(210).await?, [(o, 3), (exact, 1)]);
         db.set_tz(u, Some("Europe/Istanbul")).await?;
         assert_eq!(db.user(u).await?.tz.as_deref(), Some("Europe/Istanbul"));
         db.set_obscurity(u, "carol", 63).await?;

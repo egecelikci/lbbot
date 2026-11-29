@@ -3,14 +3,14 @@
 //! chart opens fmbot's settings form and redraws the chart in place.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use resvg::tiny_skia::{Color, FilterQuality, IntRect, Pixmap, PixmapMut, PixmapPaint, Transform};
-use futures_util::{StreamExt as _, stream};
+use futures_util::{Stream, StreamExt as _, stream};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use twilight_model::{
@@ -58,11 +58,15 @@ const SCAN: usize = 200;
 /// this many artist photos it hasn't cached; the rest show the artist's most played album until a later chart caches them.
 const NEW_PHOTOS: usize = 3;
 const COVER_BYTES: usize = 512 * 1024;
+const COVER_CONCURRENCY: usize = 24;
+const PHOTO_LOOKUP_LIMIT: Duration = Duration::from_secs(2);
+const COVER_ATTEMPT_LIMIT: Duration = Duration::from_secs(1);
 const COVER_TIMEOUT: Duration = Duration::from_secs(3);
-const COVER_BUDGET: Duration = Duration::from_secs(18);
+const COVER_BUDGET: Duration = Duration::from_secs(20);
+const METADATA_REQUEST_LIMIT: Duration = Duration::from_secs(4);
 const COVER_CACHE_BYTES: usize = 16 << 20;
 const METADATA_TTL: Duration = Duration::from_secs(15 * 60);
-/// fmbot's limit: 4 charts per user in 40 s. A filtered 10x10 costs ~15 LB requests of the 30 per 10 s all commands share.
+/// Four charts per user in 40 seconds. Metadata shares the ListenBrainz request queue.
 const PER_WINDOW: u8 = 4;
 const WINDOW: std::time::Duration = std::time::Duration::from_secs(40);
 
@@ -484,41 +488,61 @@ impl Bot {
                 }
             }
         };
-        let note = (!user.indexed).then_some("This history is still downloading, so counts may be incomplete.");
-        if let Err(e) = self.ingest.refresh_for_command(&user).await {
-            tracing::warn!(error = ?e, "update during chart failed");
-        }
+        let mut note = (!user.indexed).then_some("This history is still downloading, so counts may be incomplete.");
+        // Stored history is immediately useful while a slow upstream refresh runs.
+        let mut refresh = user.indexed.then(|| {
+            let ingest = self.ingest.clone();
+            let user = user.clone();
+            tokio::spawn(async move { ingest.refresh_for_command(&user).await })
+        });
         let from = c.days.map_or(i64::MIN, |d| now() - d * DAY);
-        let h = if let Some(guild) = target_guild {
-            match self.load_member(guild, &user, from).await? {
-                Ok(history) => history,
-                Err(response) => return Ok(with_edit(response)),
-            }
-        } else {
-            let Some(history) = self.load_since(&user, from).await? else { return Ok(with_edit(crate::hist::account_changed())) };
-            history
-        };
-        let slice: Vec<Entry> = stats::range(&h.entries, from, i64::MAX)
-            .iter()
-            .filter(|e| c.artist.is_none_or(|a| h.artist.get(&e.track) == Some(&a)))
-            .copied()
-            .collect();
-        let key = h.key(c.kind);
-        let ranked = stats::top(&slice, &key);
         let needed = (c.cols * c.rows) as usize;
-        let ranked = &ranked[..ranked.len().min(if c.filtered() || c.skip || c.rainbow { SCAN.max(needed) } else { needed })];
+        let (h, ranked, best, track_names, album_names, artist_names, facts) = loop {
+            let h = if let Some(guild) = target_guild {
+                match self.load_member(guild, &user, from).await? {
+                    Ok(history) => history,
+                    Err(response) => return Ok(with_edit(response)),
+                }
+            } else {
+                let Some(history) = self.load_since(&user, from).await? else { return Ok(with_edit(crate::hist::account_changed())) };
+                history
+            };
+            let slice: Vec<Entry> = stats::range(&h.entries, from, i64::MAX)
+                .iter()
+                .filter(|e| c.artist.is_none_or(|a| h.artist.get(&e.track) == Some(&a)))
+                .copied()
+                .collect();
+            let mut ranked = stats::top(&slice, h.key(c.kind));
+            ranked.truncate(if c.filtered() || c.skip || c.rainbow { SCAN.max(needed) } else { needed });
 
-        // Each entry's most played (track, album): the names the lookup finds its cover by.
-        let best = stats::top_pairs(&slice, &key);
-        let tracks: Vec<i32> = ranked.iter().map(|(k, _)| best[k].0).collect();
-        let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).filter(|a| *a != 0).collect();
-        let artist_ids: Vec<_> = ranked.iter().map(|r| r.0).collect();
-        let names = async {
-            if c.kind == Kind::Artist { self.db().names(Kind::Artist, &artist_ids).await } else { Ok(HashMap::new()) }
+            // Each entry's most played (track, album): the names the lookup finds its cover by.
+            let best = stats::top_pairs(&slice, h.key(c.kind));
+            let tracks: Vec<i32> = ranked.iter().map(|(k, _)| best[k].0).collect();
+            let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).filter(|a| *a != 0).collect();
+            let artist_ids: Vec<_> = ranked.iter().map(|r| r.0).collect();
+            let names = async {
+                if c.kind == Kind::Artist { self.db().names(Kind::Artist, &artist_ids).await } else { Ok(HashMap::new()) }
+            };
+            let (track_names, album_names, artist_names, facts) = tokio::try_join!(
+                self.db().name_parts(Kind::Track, &tracks), self.db().name_parts(Kind::Album, &albums), names,
+                self.db().track_facts(&tracks),
+            )?;
+            if refresh.as_ref().is_some_and(|task| ranked.is_empty() || task.is_finished())
+                && let Some(task) = refresh.take()
+            {
+                let refresh = task.await.ok().and_then(Result::ok).flatten();
+                if refresh.is_none() {
+                    note = Some("Using saved history. Recent listens may be missing.");
+                }
+                if ranked.is_empty() || refresh.is_some_and(|added| added > 0) {
+                    continue;
+                }
+            }
+            if refresh.is_some() {
+                note = Some("Using saved history. Recent listens may be missing.");
+            }
+            break (h, ranked, best, track_names, album_names, artist_names, facts);
         };
-        let (track_names, album_names, artist_names) = tokio::try_join!(
-            self.db().name_parts(Kind::Track, &tracks), self.db().name_parts(Kind::Album, &albums), names,
-        )?;
         let names = |k: &i32| {
             let (track, album) = best[k];
             let (artist, track) = track_names.get(&track).map_or(("", ""), |(a, t)| (a.as_str(), t.as_str()));
@@ -528,14 +552,15 @@ impl Bot {
         let deadline = fetch_started + COVER_BUDGET;
         let mut metadata_requests = Vec::new();
         for chunk in ranked.chunks(50) {
-            let keys = chunk.iter().map(|(k, _)| best[k]).collect();
+            let keys: Vec<_> = chunk.iter().map(|(k, _)| best[k]).collect();
             let items: Vec<_> = chunk.iter().map(|(k, _)| names(k)).collect();
+            let known: Vec<_> = keys.iter().map(|(track, _)| facts.get(track).and_then(|f| f.mbid.as_deref())).collect();
             metadata_requests.push(async move {
-                let metadata = tokio::time::timeout_at(deadline, self.chart_metadata(c.filtered(), keys, &items)).await;
+                let metadata = self.chart_metadata(c.kind, c.filtered(), keys, &items, &known, deadline).await;
                 (chunk, metadata)
             });
         }
-        let batches = stream::iter(metadata_requests).buffered(1);
+        let batches = stream::iter(metadata_requests).buffered(if needed > 50 { 2 } else { 1 });
         tokio::pin!(batches);
 
         let lb = &self.ingest.lb;
@@ -544,92 +569,77 @@ impl Bot {
         let px = cell(needed as u32);
         let skip_missing = c.skip || c.rainbow;
         let mut unavailable = false;
-        let mut batch = batches.next().await;
-        while let Some((chunk, metadata)) = batch {
-            let Ok(metadata) = metadata else {
-                return Ok(with_edit(reply("Chart metadata took too long. Try again shortly.")));
-            };
-            let metadata = metadata?;
-            let ChartMetadata { found, releases, groups } = &*metadata;
-            let release = |m: &Value| m["recording_mbid"].as_str().and_then(|r| releases.get(r)).cloned().unwrap_or_default();
+        let mut make_candidates = |(chunk, metadata): (&[(i32, u32)], Arc<ChartMetadata>), remaining| {
             let mut candidates = Vec::new();
-            for ((k, plays), mapping) in chunk.iter().zip(found) {
-                let release = release(mapping);
-                // The track's page may show another album (the original of a song heard on a compilation). Then only the
-                // release the lookup matched by album name is this album; its date and type are unknown.
-                let page_is_album = c.kind != Kind::Album || same_album(mapping, &release);
-                let group = release["release_group_mbid"].as_str().and_then(|g| groups.get(g)).filter(|_| page_is_album);
-                if c.filtered() && !keep(c, group) {
+            let ChartMetadata { found, releases, groups, incomplete } = &*metadata;
+            unavailable |= *incomplete;
+            for (&(k, plays), mapping) in chunk.iter().zip(found) {
+                let release = mapping["recording_mbid"].as_str().and_then(|r| releases.get(r)).unwrap_or(&Value::Null);
+                let (artist, track, album) = names(&k);
+                let (group_id, covers) = chart_covers(c.kind, album, mapping, release, groups);
+                if c.filtered() && !keep(c, group_id.and_then(|id| groups.get(id)), *incomplete) {
                     continue;
                 }
-                // Keep the matched release as a fallback when the preferred cover is missing or broken.
-                let covers = if page_is_album {
-                    [group.and_then(cover_url), cover_url(&release), cover_url(mapping)]
-                } else {
-                    [cover_url(mapping), None, None]
-                };
                 let lines = match c.kind {
-                    Kind::Artist => vec![artist_names.get(k).cloned().unwrap_or_default()],
-                    Kind::Album => album_names.get(k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
-                    Kind::Track => track_names.get(k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
+                    Kind::Artist => vec![artist_names.get(&k).cloned().unwrap_or_default()],
+                    Kind::Album => album_names.get(&k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
+                    Kind::Track => track_names.get(&k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
                 };
                 let fetch_photo = c.kind == Kind::Artist && photo_fetches > 0
-                    && cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, names(k).0, "", mapping).0).is_none();
+                    && cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", mapping).0).is_none();
                 photo_fetches -= usize::from(fetch_photo);
-                let names = &names;
+                let artist_mapping = (c.kind == Kind::Artist).then(|| mapping.clone());
                 let photo = async move {
-                    if c.kind != Kind::Artist {
-                        return None;
-                    }
-                    let (artist, track, album) = names(k);
+                    let mapping = artist_mapping?;
                     if !fetch_photo {
-                        return cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", mapping).0)
+                        return cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", &mapping).0)
                             .and_then(|art| art.cover);
                     }
-                    self.art(Kind::Artist, artist, Some(track), album, mapping.clone()).await.cover
+                    self.art(Kind::Artist, artist, Some(track), album, mapping).await.cover
                 };
-                candidates.push((Tile { lines, plays: *plays, image: None }, photo, covers));
-                if !skip_missing && candidates.len() == needed - tiles.len() {
+                candidates.push(CoverCandidate::new(Tile { lines, plays, image: None }, photo, covers, px));
+                if !skip_missing && candidates.len() == remaining {
                     break;
                 }
             }
+            candidates
+        };
+        let mut covers_unavailable = false;
+        while let Some(batch) = batches.next().await {
             let remaining = needed - tiles.len();
-            let needs_another_batch = candidates.len() < remaining;
-            let download = download_tiles(lb, &self.chart_cache.covers, candidates, px, skip_missing, remaining, deadline);
-            if needs_another_batch {
-                let ((group, failed), following) = tokio::join!(download, batches.next());
-                tiles.extend(group);
-                unavailable |= failed;
-                batch = following;
-            } else {
-                let (group, failed) = download.await;
-                tiles.extend(group);
-                unavailable |= failed;
-                if tiles.len() == needed { break; }
-                batch = batches.next().await;
+            let candidates = make_candidates(batch, remaining);
+            let count = candidates.len();
+            let next = async {
+                if count < remaining && let Some(batch) = batches.next().await {
+                    return make_candidates(batch, if skip_missing { remaining } else { remaining - count });
+                }
+                Vec::new()
+            };
+            let (group, failed) = finish_covers(
+                lb, &self.chart_cache.covers, candidates, next, px, skip_missing, remaining, deadline,
+            ).await;
+            tiles.extend(group);
+            covers_unavailable |= failed;
+            if tiles.len() == needed || tokio::time::Instant::now() >= deadline {
+                break;
             }
         }
-        if tiles.len() < needed {
-            if unavailable || tokio::time::Instant::now() >= deadline {
-                return Ok(with_edit(reply("Some covers are temporarily unavailable. Try again shortly.")));
-            }
-            let what = match c.filtered() || c.skip || c.rainbow || c.artist.is_some() {
-                true => format!("{} that match these settings", kind_word(c.kind)),
-                false => kind_word(c.kind).to_owned(),
+        unavailable |= covers_unavailable;
+        if tiles.is_empty() {
+            let text = if unavailable {
+                "Chart data is temporarily unavailable. Try again shortly.".to_owned()
+            } else {
+                format!("No {} match these settings ({}).", kind_word(c.kind), period_name(c.days))
             };
-            let text = format!(
-                "Not enough {what} in this period ({}): needed {needed}, found {}.\n\nTry a smaller chart or a longer period (weekly/monthly/quarterly/half/yearly/alltime).",
-                period_name(c.days),
-                tiles.len()
-            );
             return Ok(with_edit(with_note(reply(text), note)));
         }
+        let shown = tiles.len();
         let missing = tiles.iter().filter(|t| t.image.is_none()).count();
         let fetch_ms = fetch_started.elapsed().as_millis();
         let drawn = c.clone();
         let render_started = Instant::now();
         let png = tokio::task::spawn_blocking(move || render(&drawn, tiles)).await??;
-        tracing::debug!(fetch_ms, render_ms = render_started.elapsed().as_millis(), tiles = needed, missing, "chart completed");
+        tracing::debug!(fetch_ms, render_ms = render_started.elapsed().as_millis(), tiles = shown, missing, "chart completed");
 
         let mut settings = Vec::new();
         if let Some(a) = c.artist {
@@ -643,10 +653,16 @@ impl Bot {
         }
         settings.extend(c.skip.then(|| format!("{} without an image skipped", capitalized(kind_word(c.kind)))));
         settings.extend(c.rainbow.then(|| "Rainbow sorted".to_owned()));
-        let total = i64::from(h.listens) + user.count_offset();
+        let total = i64::from(h.listens);
         let mut footer = format!("{} has {total} listens", user.lb_name);
         if missing > 0 {
             footer.push_str(&format!(" · {missing} without a cover"));
+        }
+        if shown < needed {
+            footer.push_str(&format!(" · showing {shown} of {needed}"));
+        }
+        if unavailable {
+            footer.push_str(" · some chart data could not be loaded");
         }
         let kind = match c.kind {
             Kind::Album => "album",
@@ -669,50 +685,97 @@ impl Bot {
     }
 }
 
+type ChartMetadataKey = (Kind, bool, Vec<(i32, i32)>, Vec<Option<String>>);
+
 #[derive(Default)]
 pub(crate) struct ChartCache {
     covers: CoverCache,
-    metadata: Mutex<HashMap<(bool, Vec<(i32, i32)>), (Instant, Arc<ChartMetadata>)>>,
+    metadata: Mutex<HashMap<ChartMetadataKey, (Instant, Arc<ChartMetadata>)>>,
 }
 
 struct ChartMetadata {
     found: Vec<Value>,
     releases: HashMap<String, Value>,
     groups: HashMap<String, Value>,
+    incomplete: bool,
 }
 
 impl Bot {
     async fn chart_metadata(
-        &self, filtered: bool, keys: Vec<(i32, i32)>, items: &[(&str, &str, Option<&str>)],
-    ) -> Result<Arc<ChartMetadata>> {
-        let key = (filtered, keys);
+        &self, kind: Kind, filtered: bool, keys: Vec<(i32, i32)>, items: &[(&str, &str, Option<&str>)],
+        known: &[Option<&str>], deadline: tokio::time::Instant,
+    ) -> Arc<ChartMetadata> {
+        let key = (kind, filtered, keys, known.iter().map(|id| id.map(str::to_owned)).collect());
         if let Some((_, metadata)) = self.chart_cache.metadata.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < METADATA_TTL) {
-            return Ok(metadata.clone());
+            return metadata.clone();
         }
         let lb = &self.ingest.lb;
-        let found = lb.lookup_many(items).await?;
-        let tracks: Vec<_> = key.1.iter().map(|&(track, _)| track).collect();
-        let releases = async {
-            let mut recordings: Vec<_> = found.iter().filter_map(|m| m["recording_mbid"].as_str()).collect();
-            recordings.sort_unstable();
-            recordings.dedup();
-            let releases = lb.recording_releases(&recordings).await?;
-            let groups = if filtered {
-                let mut ids: Vec<_> = releases.values().filter_map(|r| r["release_group_mbid"].as_str()).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                lb.release_groups(&ids).await?
-            } else {
-                HashMap::new()
-            };
-            Ok::<_, anyhow::Error>((releases, groups))
+        // For tracks, a recording ID already identifies the desired release metadata.
+        // Album lookups still include the album name to distinguish compilations and editions.
+        let lookup: Vec<_> = items.iter().zip(known).map(|(&item, id)| {
+            if kind == Kind::Track && id.is_some() { ("", "", None) } else { item }
+        }).collect();
+        let (mut found, mut incomplete) = chart_request(deadline, lb.lookup_many(&lookup)).await;
+        found.resize(items.len(), Value::Null);
+        let mut recordings: Vec<_> = found.iter().zip(known)
+            .filter_map(|(mapping, &id)| mapping["recording_mbid"].as_str().or(id))
+            .collect();
+        recordings.sort_unstable();
+        recordings.dedup();
+        let tracks: Vec<_> = key.2.iter().map(|&(track, _)| track).collect();
+        let save = async {
+            if found.iter().all(Value::is_null) {
+                return;
+            }
+            if let Ok(Err(error)) = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + METADATA_REQUEST_LIMIT), self.save_found(&tracks, &found)).await {
+                tracing::warn!(?error, "storing a chart's lookups failed");
+            }
         };
-        let (saved, releases) = tokio::join!(self.save_found(&tracks, &found), releases);
-        if let Err(e) = saved {
-            tracing::warn!(error = ?e, "storing a chart's lookups failed");
+        let ((), (releases, failed)) = tokio::join!(save, chart_request(deadline, lb.recording_releases(&recordings)));
+        incomplete |= failed;
+        if kind == Kind::Track {
+            let fallback: Vec<_> = items.iter().zip(known).map(|(&item, id)| {
+                let missing = id.is_some_and(|id| {
+                    let release = releases.get(id).unwrap_or(&Value::Null);
+                    !has_cover_id(release)
+                });
+                if missing { item } else { ("", "", None) }
+            }).collect();
+            if fallback.iter().any(|(artist, _, _)| !artist.is_empty()) {
+                let (fallback, failed) = chart_request(deadline, lb.lookup_many(&fallback)).await;
+                incomplete |= failed;
+                for ((mapping, candidate), &id) in found.iter_mut().zip(fallback).zip(known) {
+                    if candidate["recording_mbid"].as_str().is_some_and(|recording| Some(recording) == id) {
+                        *mapping = candidate;
+                    }
+                }
+            }
         }
-        let (releases, groups) = releases?;
-        let metadata = Arc::new(ChartMetadata { found, releases, groups });
+        for (mapping, &id) in found.iter_mut().zip(known) {
+            if mapping["recording_mbid"].as_str().is_none() && let Some(id) = id {
+                if mapping.is_null() {
+                    *mapping = serde_json::json!({});
+                }
+                mapping["recording_mbid"] = id.into();
+            }
+        }
+        let groups = if filtered {
+            let mut ids: Vec<_> = found.iter().zip(items).filter_map(|(mapping, &(_, _, album))| {
+                let release = mapping["recording_mbid"].as_str().and_then(|id| releases.get(id)).unwrap_or(&Value::Null);
+                chart_album_group(kind, album, mapping, release).2
+            }).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let (groups, failed) = chart_request(deadline, lb.release_groups(&ids)).await;
+            incomplete |= failed;
+            groups
+        } else {
+            HashMap::new()
+        };
+        let metadata = Arc::new(ChartMetadata { found, releases, groups, incomplete });
+        if incomplete {
+            return metadata;
+        }
         let mut cache = self.chart_cache.metadata.lock().unwrap();
         if cache.len() >= 64
             && let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone())
@@ -720,9 +783,25 @@ impl Bot {
             cache.remove(&oldest);
         }
         cache.insert(key, (Instant::now(), metadata.clone()));
-        Ok(metadata)
+        metadata
     }
 }
+
+async fn chart_request<T: Default>(deadline: tokio::time::Instant, request: impl Future<Output = Result<T>>) -> (T, bool) {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return (T::default(), true);
+    }
+    match tokio::time::timeout_at(deadline.min(now + METADATA_REQUEST_LIMIT), request).await {
+        Ok(Ok(data)) => (data, false),
+        Ok(Err(error)) => {
+            tracing::debug!(?error, "chart metadata request failed");
+            (T::default(), true)
+        }
+        Err(_) => (T::default(), true),
+    }
+}
+
 
 struct CoverImage {
     pixels: Pixmap,
@@ -915,51 +994,156 @@ impl CoverCache {
     }
 }
 
-async fn download_tiles(
-    lb: &crate::lb::Lb, cache: &CoverCache,
-    candidates: Vec<(Tile, impl Future<Output = Option<String>>, [Option<String>; 3])>,
+struct CoverCandidate<F> {
+    tile: Tile,
+    photo: Option<F>,
+    urls: VecDeque<(String, bool)>,
+    failed: bool,
+}
+
+impl<F> CoverCandidate<F> {
+    fn new<const N: usize>(tile: Tile, photo: F, covers: [Option<String>; N], px: u32) -> Self {
+        let mut urls = VecDeque::new();
+        for url in covers.into_iter().flatten().map(|url| thumb(&url, px)) {
+            if !urls.iter().any(|(candidate, _)| candidate == &url) {
+                urls.push_back((url, false));
+            }
+        }
+        Self { tile, photo: Some(photo), urls, failed: false }
+    }
+
+    fn has_fallback(&self) -> bool {
+        self.tile.image.is_none() && !self.urls.is_empty()
+    }
+}
+
+async fn cover_round<F: Future<Output = Option<String>>>(
+    lb: &crate::lb::Lb, cache: &CoverCache, candidates: impl Stream<Item = CoverCandidate<F>>,
     px: u32, skip_missing: bool, needed: usize, deadline: tokio::time::Instant,
-) -> (Vec<Tile>, bool) {
-    let downloads = stream::iter(candidates.into_iter().enumerate())
-        .map(|(index, (mut tile, photo, covers))| async move {
-            let (image, unavailable) = tokio::time::timeout_at(deadline, async {
-                let mut unavailable = false;
-                let mut attempted = Vec::new();
-                for source in photo.await.into_iter().chain(covers.into_iter().flatten()) {
-                    let url = thumb(&source, px);
-                    if attempted.contains(&url) {
-                        continue;
+) -> Vec<CoverCandidate<F>> {
+    let downloads = candidates.enumerate().map(|(index, mut candidate)| async move {
+        if candidate.tile.image.is_none() {
+            if let Some(photo) = candidate.photo.take() {
+                let photo_deadline = deadline.min(tokio::time::Instant::now() + PHOTO_LOOKUP_LIMIT);
+                match tokio::time::timeout_at(photo_deadline, photo).await {
+                    Ok(Some(source)) => {
+                        let url = thumb(&source, px);
+                        candidate.urls.retain(|(other, _)| other != &url);
+                        candidate.urls.push_front((url, false));
                     }
-                    attempted.push(url.clone());
-                    match cache.get(lb, url, px).await {
-                        CoverResult::Image(image) => return (Some(image), false),
-                        CoverResult::Unavailable => unavailable = true,
-                        CoverResult::Missing => {}
-                    }
+                    Ok(None) => {}
+                    Err(_) => candidate.failed = true,
                 }
-                (None, unavailable)
-            }).await.unwrap_or((None, true));
-            tile.image = image;
-            (index, tile, unavailable)
-        })
-        .buffer_unordered(16);
-    tokio::pin!(downloads);
-    let (mut ready, mut ordered, mut next) = (BTreeMap::new(), Vec::new(), 0);
-    let mut unavailable = false;
-    while let Some((index, tile, failed)) = downloads.next().await {
-        unavailable |= failed;
-        ready.insert(index, tile);
-        while let Some(tile) = ready.remove(&next) {
-            next += 1;
-            if !skip_missing || tile.image.is_some() {
-                ordered.push(tile);
-                if ordered.len() == needed {
-                    return (ordered, unavailable);
+            }
+            if let Some((url, retry)) = candidate.urls.pop_front() {
+                let limit = if retry { COVER_TIMEOUT } else { COVER_ATTEMPT_LIMIT };
+                let attempt_deadline = deadline.min(tokio::time::Instant::now() + limit);
+                match tokio::time::timeout_at(attempt_deadline, cache.get(lb, url.clone(), px)).await {
+                    Ok(CoverResult::Image(image)) => candidate.tile.image = Some(image),
+                    Ok(CoverResult::Missing) => {}
+                    Ok(CoverResult::Unavailable) => candidate.failed = true,
+                    Err(_) => {
+                        candidate.failed = true;
+                        if !retry {
+                            candidate.urls.push_back((url, true));
+                        }
+                    }
                 }
             }
         }
+        (index, candidate)
+    }).buffer_unordered(COVER_CONCURRENCY);
+    tokio::pin!(downloads);
+    let mut ready = BTreeMap::new();
+    let mut finished = Vec::new();
+    let mut confirmed = 0;
+    let mut pending = false;
+    while let Some((index, candidate)) = downloads.next().await {
+        ready.insert(index, candidate);
+        while let Some(candidate) = ready.remove(&finished.len()) {
+            pending |= candidate.has_fallback();
+            if !pending && (!skip_missing || candidate.tile.image.is_some()) {
+                confirmed += 1;
+            }
+            finished.push(candidate);
+            if confirmed == needed {
+                return finished;
+            }
+        }
     }
-    (ordered, unavailable)
+    finished
+}
+
+async fn finish_covers<F: Future<Output = Option<String>>>(
+    lb: &crate::lb::Lb, cache: &CoverCache, candidates: Vec<CoverCandidate<F>>,
+    next: impl Future<Output = Vec<CoverCandidate<F>>>,
+    px: u32, skip_missing: bool, needed: usize, deadline: tokio::time::Instant,
+) -> (Vec<Tile>, bool) {
+    // Advance metadata even while every download slot is busy. Both batches share the same slots.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let next_batch = stream::once(async { receive.await.unwrap_or_default() }).flat_map(stream::iter);
+    let queue = stream::iter(candidates).chain(next_batch);
+    let (mut candidates, _) = tokio::join!(
+        cover_round(lb, cache, queue, px, skip_missing, needed, deadline),
+        async { let _ = send.send(next.await); },
+    );
+    while candidates.iter().any(CoverCandidate::has_fallback) && tokio::time::Instant::now() < deadline {
+        candidates = cover_round(lb, cache, stream::iter(candidates), px, skip_missing, needed, deadline).await;
+    }
+    let mut unavailable = false;
+    let tiles = candidates.into_iter().filter_map(|candidate| {
+        if candidate.tile.image.is_none() {
+            unavailable |= candidate.failed || candidate.has_fallback();
+        }
+        (!skip_missing || candidate.tile.image.is_some()).then_some(candidate.tile)
+    }).take(needed).collect();
+    (tiles, unavailable)
+}
+
+fn chart_album_group<'a>(
+    kind: Kind, album: Option<&str>, mapping: &'a Value, release: &'a Value,
+) -> (bool, bool, Option<&'a str>) {
+    let title = album.map(|title| album_key(title).to_lowercase());
+    let matches_title = |name: &Value| {
+        name.as_str().zip(title.as_ref()).is_some_and(|(name, title)| album_key(name).to_lowercase() == *title)
+    };
+    let lookup_title_matches = matches_title(&mapping["release_name"]);
+    let page_title_matches = matches_title(&release["name"]);
+    let lookup_is_album = kind != Kind::Album || lookup_title_matches
+        || (page_title_matches && mapping["release_name"].is_null() && same_album(mapping, release));
+    let conflicting_group = lookup_title_matches
+        && mapping["release_group_mbid"].as_str().zip(release["release_group_mbid"].as_str())
+            .is_some_and(|(matched, page)| !matched.eq_ignore_ascii_case(page));
+    let page_is_album = kind != Kind::Album || (!conflicting_group && (page_title_matches
+        || (lookup_title_matches && release["name"].is_null() && same_album(mapping, release))));
+    let group_id = (if page_is_album { release["release_group_mbid"].as_str() } else { None })
+        .or_else(|| if lookup_is_album { mapping["release_group_mbid"].as_str() } else { None });
+    (page_is_album, lookup_is_album, group_id)
+}
+
+fn has_cover_id(metadata: &Value) -> bool {
+    metadata["caa_id"].as_i64().is_some() && metadata["caa_release_mbid"].as_str().is_some()
+}
+
+fn chart_covers<'a>(
+    kind: Kind, album: Option<&str>, mapping: &'a Value, release: &'a Value, groups: &HashMap<String, Value>,
+) -> (Option<&'a str>, [Option<String>; 4]) {
+    let (page_is_album, lookup_is_album, group_id) = chart_album_group(kind, album, mapping, release);
+    let group_cover = group_id.and_then(|id| groups.get(id)).and_then(cover_url);
+    let group_front = group_id.and_then(|id| crate::lb::uuid(&Value::String(id.to_owned())))
+        .map(|id| format!("https://coverartarchive.org/release-group/{id}/front-1200"));
+    let page_cover = if page_is_album {
+        cover_url(release).or_else(|| crate::lb::uuid(&release["mbid"])
+            .map(|id| format!("https://coverartarchive.org/release/{id}/front-1200")))
+    } else {
+        None
+    };
+    let lookup_cover = if lookup_is_album { cover_url(mapping) } else { None };
+    let mut covers = [group_cover, page_cover, lookup_cover, group_front];
+    if kind == Kind::Track && has_cover_id(mapping) && !has_cover_id(release) {
+        covers.swap(1, 2);
+    }
+    (group_id, covers)
 }
 
 /// Whether the release on a track's page is the album the lookup matched. Both use MusicBrainz's spelling ("…And
@@ -982,10 +1166,11 @@ fn allow(uses: &mut HashMap<i64, (std::time::Instant, u8)>, user: i64, now: std:
 }
 
 /// Whether an album passes the release filters. A year filter needs a known date; only known singles are hidden.
-fn keep(c: &Chart, group: Option<&Value>) -> bool {
+fn keep(c: &Chart, group: Option<&Value>, incomplete: bool) -> bool {
     let year = group.and_then(|g| g["date"].as_str()).and_then(|d| d.get(..4)).and_then(|y| y.parse::<i64>().ok());
-    let single = group.is_some_and(|g| g["type"].as_str() == Some("Single"));
-    c.year.is_none_or(|y| year == Some(y)) && c.decade.is_none_or(|d| year.is_some_and(|y| y / 10 * 10 == d)) && !(c.no_singles && single)
+    let release_type = group.and_then(|g| g["type"].as_str());
+    let excluded = c.no_singles && release_type.map_or(incomplete, |kind| kind == "Single");
+    c.year.is_none_or(|y| year == Some(y)) && c.decade.is_none_or(|d| year.is_some_and(|y| y / 10 * 10 == d)) && !excluded
 }
 
 fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Vec<u8>> {
@@ -993,7 +1178,8 @@ fn render(c: &Chart, mut tiles: Vec<Tile>) -> Result<Vec<u8>> {
         rainbow(&mut tiles);
     }
     let px = cell(c.cols * c.rows);
-    let mut canvas = Pixmap::new(c.cols * px, c.rows * px).context("empty chart")?;
+    let rows = (tiles.len() as u32).div_ceil(c.cols).max(1);
+    let mut canvas = Pixmap::new(c.cols * px, rows * px).context("empty chart")?;
     canvas.fill(Color::from_rgba8(23, 21, 43, 255));
     let stride = canvas.width() as usize * 4;
     for (i, tile) in tiles.iter().enumerate() {
@@ -1158,6 +1344,252 @@ fn hsl([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn download_tiles<const N: usize>(
+        lb: &crate::lb::Lb, cache: &CoverCache,
+        candidates: Vec<(Tile, impl Future<Output = Option<String>>, [Option<String>; N])>,
+        px: u32, skip_missing: bool, needed: usize, deadline: tokio::time::Instant,
+    ) -> (Vec<Tile>, bool) {
+        let candidates = candidates.into_iter().map(|(tile, photo, covers)| CoverCandidate::new(tile, photo, covers, px)).collect();
+        finish_covers(lb, cache, candidates, std::future::ready(Vec::new()), px, skip_missing, needed, deadline).await
+    }
+
+
+    #[test]
+    fn recording_release_ids_supply_cover_fallbacks_for_the_matching_album() {
+        let album = "Album";
+        let release = "e97f805a-ab48-4c52-855e-07049142113d";
+        let group = "e97f805a-ab48-4c52-855e-07049142113e";
+        let page = serde_json::json!({"mbid": release, "name": album, "release_group_mbid": group});
+        let (_, covers) = chart_covers(Kind::Album, Some(album), &Value::Null, &page, &HashMap::new());
+        let links: Vec<_> = covers.into_iter().flatten().map(|url| thumb(&url, 154)).collect();
+        assert_eq!(links, [
+            format!("https://coverartarchive.org/release/{release}/front-250"),
+            format!("https://coverartarchive.org/release-group/{group}/front-250"),
+        ]);
+        let (_, covers) = chart_covers(Kind::Album, Some("Compilation"), &Value::Null, &page, &HashMap::new());
+        assert!(covers.into_iter().all(|url| url.is_none()));
+        let original = serde_json::json!({"release_name":album, "release_mbid":release, "release_group_mbid":group});
+        let (matched_group, covers) = chart_covers(Kind::Album, Some("Compilation"), &original, &page, &HashMap::new());
+        assert!(matched_group.is_none());
+        assert!(covers.into_iter().all(|url| url.is_none()));
+        let same_release = serde_json::json!({"release_mbid":release, "caa_release_mbid":release, "caa_id": 42});
+        let (_, covers) = chart_covers(Kind::Album, Some(album), &same_release, &page, &HashMap::new());
+        assert_eq!(covers[2], cover_url(&same_release));
+    }
+
+    #[tokio::test]
+    async fn track_without_release_art_recovers_a_cover_from_the_name_lookup() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+        let db = crate::db::Db(pool, Arc::new(crate::crypto::test_crypto()));
+        let bot = crate::meta::tests::bot(db, lb);
+        let id = "e97f805a-ab48-4c52-855e-07049142113d";
+        let cover_id = "e97f805a-ab48-4c52-855e-07049142113e";
+        let release_id = "e97f805a-ab48-4c52-855e-07049142113f";
+        let server = tokio::spawn(async move {
+            let recording = serde_json::json!({id: {"release": {"mbid": release_id, "name": "Example Release"}}}).to_string();
+            let hit = serde_json::json!([{
+                "index":0, "artist_credit_name":"Example Artist", "recording_mbid":id, "caa_release_mbid":cover_id, "caa_id":42,
+            }]).to_string();
+            for (path, body) in [
+                ("POST /1/metadata/lookup/ ", r#"[{"index":0}]"#),
+                ("GET /1/metadata/recording/", recording.as_str()),
+                ("POST /1/metadata/lookup/ ", hit.as_str()),
+            ] {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 1024];
+                let count = socket.read(&mut request).await?;
+                assert!(request[..count].starts_with(path.as_bytes()));
+                let reply = format!("HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 20\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+        let cached_miss = bot.chart_metadata(
+            Kind::Track, false, vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[None],
+            tokio::time::Instant::now() + COVER_BUDGET,
+        ).await;
+        assert!(!cached_miss.incomplete);
+        assert!(cached_miss.found[0]["recording_mbid"].is_null());
+        let metadata = bot.chart_metadata(
+            Kind::Track, false, vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[Some(id)],
+            tokio::time::Instant::now() + COVER_BUDGET,
+        ).await;
+        assert!(!metadata.incomplete);
+        let (_, covers) = chart_covers(Kind::Track, None, &metadata.found[0], &metadata.releases[id], &metadata.groups);
+        assert_eq!(covers.into_iter().flatten().collect::<Vec<_>>(), [
+            format!("https://coverartarchive.org/release/{cover_id}/42-1200.jpg"),
+            format!("https://coverartarchive.org/release/{release_id}/front-1200"),
+        ]);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ready_metadata_group_downloads_while_an_earlier_cover_waits() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let (requested, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut request = [0; 1024];
+            let (mut first, _) = listener.accept().await?;
+            let size = first.read(&mut request).await?;
+            assert!(request[..size].starts_with(b"GET /first "));
+            let _ = requested.send(());
+            let (mut second, _) = listener.accept().await?;
+            let size = second.read(&mut request).await?;
+            assert!(request[..size].starts_with(b"GET /second "));
+            let response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            second.write_all(response).await?;
+            first.write_all(response).await?;
+            anyhow::Ok(())
+        });
+        let lb = crate::lb::Lb::with_base(&base, String::new());
+        let cache = CoverCache::default();
+        let candidate = |path, plays| CoverCandidate::new(
+            Tile { lines: Vec::new(), plays, image: None }, std::future::ready(None), [Some(format!("{base}/{path}"))], 250,
+        );
+        let first = vec![candidate("first", 2)];
+        let next = async {
+            received.await.unwrap();
+            vec![candidate("second", 1)]
+        };
+        let deadline = tokio::time::Instant::now() + COVER_BUDGET;
+        let (tiles, unavailable) = tokio::time::timeout(Duration::from_millis(750),
+            finish_covers(&lb, &cache, first, next, 250, false, 2, deadline),
+        ).await?;
+        assert!(!unavailable);
+        assert_eq!(tiles.into_iter().map(|tile| tile.plays).collect::<Vec<_>>(), [2, 1]);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn artist_photo_lookup_can_take_longer_than_a_cover_download() {
+        let url = "http://127.0.0.1:1/cover";
+        let lb = crate::lb::Lb::with_base(url, String::new());
+        let cache = CoverCache::default();
+        let source = Arc::new(CoverSource {
+            kind: "image/png".into(), bytes: Vec::new(),
+            tile: Mutex::new((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250))),
+            resize: Default::default(),
+        });
+        cache.0.lock().unwrap().insert(url.into(), Arc::new(CoverEntry {
+            result: OnceCell::new_with(Some((Instant::now(), CoverResult::Image(source)))),
+            ..Default::default()
+        }));
+        let photo = async move {
+            tokio::time::sleep(COVER_ATTEMPT_LIMIT + Duration::from_millis(150)).await;
+            Some(url.into())
+        };
+        let candidates = vec![(Tile { lines: Vec::new(), plays: 1, image: None }, photo, [None::<String>; 0])];
+        let (tiles, unavailable) = download_tiles(
+            &lb, &cache, candidates, 250, false, 1, tokio::time::Instant::now() + COVER_BUDGET,
+        ).await;
+        assert!(tiles[0].image.is_some());
+        assert!(!unavailable);
+    }
+
+    #[tokio::test]
+    async fn finishes_once_the_ranked_prefix_is_ready() {
+        let lb = crate::lb::Lb::with_base("http://127.0.0.1:1", String::new());
+        let cache = CoverCache::default();
+        let url = "http://127.0.0.1:1/cover";
+        let source = Arc::new(CoverSource {
+            kind: "image/png".into(), bytes: Vec::new(),
+            tile: Mutex::new((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250))),
+            resize: Default::default(),
+        });
+        let entry = CoverEntry {
+            result: OnceCell::new_with(Some((Instant::now(), CoverResult::Image(source)))),
+            ..Default::default()
+        };
+        cache.0.lock().unwrap().insert(url.into(), Arc::new(entry));
+        let candidates = (0..25).map(|index| {
+            let photo = async move {
+                if index != 0 {
+                    std::future::pending::<()>().await;
+                }
+                Some(url.to_owned())
+            };
+            (Tile { lines: Vec::new(), plays: index, image: None }, photo, [None::<String>; 0])
+        }).collect();
+        let (tiles, failed) = tokio::time::timeout(Duration::from_millis(500),
+            download_tiles(&lb, &cache, candidates, 250, true, 1, tokio::time::Instant::now() + COVER_BUDGET),
+        ).await.expect("a ready first rank must not wait for unused candidates");
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].plays, 0);
+        assert!(!failed);
+    }
+
+    #[tokio::test]
+    async fn retries_a_valid_cover_that_misses_the_first_round() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/cover", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            assert!(first.read(&mut request).await? > 0);
+            let (mut second, _) = listener.accept().await?;
+            assert!(second.read(&mut request).await? > 0);
+            tokio::time::sleep(COVER_ATTEMPT_LIMIT + Duration::from_millis(150)).await;
+            let png = Pixmap::new(250, 250).unwrap().encode_png()?;
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+            second.write_all(header.as_bytes()).await?;
+            second.write_all(&png).await?;
+            anyhow::Ok(())
+        });
+        let lb = crate::lb::Lb::with_base(&url, String::new());
+        let cache = CoverCache::default();
+        let candidates = vec![(Tile { lines: Vec::new(), plays: 1, image: None }, std::future::ready(None), [Some(url)])];
+        let (tiles, failed) = download_tiles(&lb, &cache, candidates, 250, false, 1, tokio::time::Instant::now() + COVER_BUDGET).await;
+        assert!(tiles[0].image.is_some());
+        assert!(!failed);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_wave_of_slow_covers_leaves_time_for_later_cached_art() {
+        let lb = crate::lb::Lb::with_base("http://127.0.0.1:1", String::new());
+        let cache = CoverCache::default();
+        let url = "http://127.0.0.1:1/cover";
+        let source = Arc::new(CoverSource {
+            kind: "image/png".into(),
+            bytes: Vec::new(),
+            tile: Mutex::new((250, CoverImage::new(Pixmap::new(250, 250).unwrap(), 250))),
+            resize: Default::default(),
+        });
+        let entry = CoverEntry {
+            result: OnceCell::new_with(Some((Instant::now(), CoverResult::Image(source)))),
+            ..Default::default()
+        };
+        cache.0.lock().unwrap().insert(url.into(), Arc::new(entry));
+        let candidates = (0..=COVER_CONCURRENCY).map(|index| {
+            let photo = async move {
+                if index < COVER_CONCURRENCY {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Some(url.to_owned())
+            };
+            (Tile { lines: Vec::new(), plays: index as u32, image: None }, photo, [None::<String>; 0])
+        }).collect();
+        let deadline = tokio::time::Instant::now() + PHOTO_LOOKUP_LIMIT + Duration::from_millis(500);
+        let (tiles, unavailable) = download_tiles(&lb, &cache, candidates, 250, true, 1, deadline).await;
+        assert!(unavailable);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].plays as usize, COVER_CONCURRENCY);
+    }
 
     #[test]
     fn the_first_decode_populates_the_cache_after_a_timeout() -> Result<()> {
@@ -1363,21 +1795,21 @@ mod tests {
     async fn slow_cover_keeps_its_rank_without_stalling_other_downloads() {
         let lb = crate::lb::Lb::with_base("http://127.0.0.1:1", String::new());
         let progress = tokio::sync::Notify::new();
-        let candidates = (0..17).map(|index| {
+        let candidates = (0..=COVER_CONCURRENCY).map(|index| {
             let progress = &progress;
             let photo = async move {
                 if index == 0 { progress.notified().await; }
-                if index == 16 { progress.notify_one(); }
+                if index == COVER_CONCURRENCY { progress.notify_one(); }
                 None
             };
-            (Tile { lines: Vec::new(), plays: index, image: None }, photo, [None, None, None])
+            (Tile { lines: Vec::new(), plays: index as u32, image: None }, photo, [None, None, None])
         }).collect();
         let cache = CoverCache::default();
         let deadline = tokio::time::Instant::now() + COVER_BUDGET;
         let tiles = tokio::time::timeout(
-            Duration::from_secs(1), download_tiles(&lb, &cache, candidates, 250, false, 17, deadline),
+            Duration::from_secs(1), download_tiles(&lb, &cache, candidates, 250, false, COVER_CONCURRENCY + 1, deadline),
         ).await.expect("a slow first cover must not stall later candidates");
-        assert!(tiles.0.iter().map(|tile| tile.plays).eq(0..17));
+        assert!(tiles.0.iter().map(|tile| tile.plays as usize).eq(0..=COVER_CONCURRENCY));
         assert!(!tiles.1);
     }
 
@@ -1434,12 +1866,13 @@ mod tests {
         let group = serde_json::json!({"date": "1994-08-22", "type": "Album"});
         let single = serde_json::json!({"date": "2024-01-05", "type": "Single"});
         let (aoty, _) = parse(Kind::Album, "r:1994");
-        assert!(keep(&aoty, Some(&group)));
-        assert!(!keep(&aoty, Some(&single)));
-        assert!(!keep(&aoty, None), "unknown date");
-        assert!(keep(&parse(Kind::Album, "d:90s").0, Some(&group)));
+        assert!(keep(&aoty, Some(&group), false));
+        assert!(!keep(&aoty, Some(&single), false));
+        assert!(!keep(&aoty, None, false), "unknown date");
+        assert!(keep(&parse(Kind::Album, "d:90s").0, Some(&group), false));
         let (ns, _) = parse(Kind::Album, "ns");
-        assert!(!keep(&ns, Some(&single)) && keep(&ns, Some(&group)) && keep(&ns, None));
+        assert!(!keep(&ns, Some(&single), false) && keep(&ns, Some(&group), false) && keep(&ns, None, false));
+        assert!(!keep(&ns, None, true) && keep(&ns, Some(&group), true));
         // A track heard on "Greatest Hits" whose page shows "A Night at the Opera" isn't that album.
         use serde_json::json;
         assert!(!same_album(&json!({"release_mbid": "g", "release_name": "Greatest Hits"}), &json!({"mbid": "o", "name": "A Night at the Opera"})));
@@ -1448,6 +1881,22 @@ mod tests {
         assert!(same_album(&justice, &json!({"mbid": "j", "name": "…And Justice for All"})));
         assert!(same_album(&justice, &json!({"mbid": "d", "name": "…And Justice for All (Deluxe Edition)"})));
         assert!(!same_album(&json!(null), &json!({"mbid": "j", "name": ""})), "no match at all");
+    }
+
+    #[test]
+    fn album_cover_and_filter_use_the_matched_group_when_titles_collide() {
+        let lookup = serde_json::json!({"release_name": "Same Title", "release_group_mbid": "original", "release_mbid": "r1"});
+        let page = serde_json::json!({"name": "Same Title (Deluxe Edition)", "release_group_mbid": "remake", "release_mbid": "r2"});
+        let groups = HashMap::from([
+            ("original".into(), serde_json::json!({"date": "1999"})),
+            ("remake".into(), serde_json::json!({"date": "2024"})),
+        ]);
+        let (group, covers) = chart_covers(Kind::Album, Some("Same Title"), &lookup, &page, &groups);
+        assert_eq!(group, Some("original"));
+        assert!(covers[1].is_none());
+        assert!(covers[2].as_deref().unwrap().contains("/r1/"));
+        assert!(keep(&parse(Kind::Album, "r:1999").0, group.and_then(|id| groups.get(id)), false));
+        assert_eq!(chart_album_group(Kind::Track, Some("Same Title"), &lookup, &page).2, Some("remake"));
     }
 
     #[test]
@@ -1557,7 +2006,7 @@ mod tests {
         let release = lb.recording_releases(&[roads]).await.unwrap().remove(roads).unwrap();
         assert_eq!((release["year"].as_i64(), release["release_group_mbid"].as_str()), (Some(1994), Some("48140466-cff6-3222-bd55-63c27e43190d")));
         let group = lb.release_groups(&["48140466-cff6-3222-bd55-63c27e43190d"]).await.unwrap().remove("48140466-cff6-3222-bd55-63c27e43190d").unwrap();
-        assert!(keep(&parse(Kind::Album, "r:1994 ns").0, Some(&group)));
+        assert!(keep(&parse(Kind::Album, "r:1994 ns").0, Some(&group), false));
         if std::env::var("LB_TOKEN").is_ok_and(|t| !t.is_empty()) {
             let found = lb.lookup_many(&[("Portishead", "Roads", Some("Dummy")), ("Nobody Real", "", None), ("Portishead", "Glory Box", None)]).await.unwrap();
             assert!(found[0]["recording_mbid"].is_string() && found[1].is_null() && found[2]["recording_mbid"].is_string(), "{found:?}");

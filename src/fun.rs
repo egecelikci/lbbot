@@ -114,7 +114,7 @@ impl Bot {
                 break;
             }
         }
-        let top: Vec<(i32, u32)> = stats::top(&h.entries, |e| Some(e.track)).into_iter().take(300).collect();
+        let top: Vec<(i32, u32)> = stats::top(&h.entries, |e| Some(e.recording_key())).into_iter().take(300).collect();
         // Only the release section needs ListenBrainz; when it's down the years above still show.
         let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::RecordingDetails).await.unwrap_or_else(|e| {
             tracing::warn!(error = ?e, "release dates for on this day failed");
@@ -222,17 +222,54 @@ impl Bot {
     /// Alistral's underrated radio as a list: your tracks scored by your rank and your share of all LB listens.
     pub(crate) async fn hidden(&self, h: &Hist, o: &Opts) -> Result<EmbedBuilder> {
         let (from, label) = since(o, None, "all time");
-        let top: Vec<(i32, u32)> = stats::top(stats::range(&h.entries, from, i64::MAX), |e| Some(e.track)).into_iter().take(200).collect();
-        let all_time: HashMap<i32, u32> = stats::top(&h.entries, |e| Some(e.track)).into_iter().collect();
-        let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::Id).await?;
-        let mbids: Vec<&str> = top.iter().filter_map(|t| facts.get(&t.0)?.mbid.as_deref()).collect();
-        let pop = self.popularity("recording", &mbids).await?;
-        let mut scored: Vec<(f64, i32, i64, i64)> = Vec::new();
-        for (rank, (t, _)) in top.iter().enumerate() {
-            let Some(&(_, listens)) = facts.get(t).and_then(|f| pop.get(f.mbid.as_deref()?)) else { continue };
-            let mine = i64::from(all_time[t]);
-            scored.push((stats::underrated(rank, mine, listens), *t, mine, listens.max(mine)));
+        let period = stats::top(stats::range(&h.entries, from, i64::MAX), |e| Some(e.recording_key()));
+        let candidates: Vec<i32> = period.iter().map(|t| t.0).collect();
+        let mut facts = self.db().track_facts(&candidates).await?;
+        let unresolved: Vec<_> = rank_hidden_recordings(&period, &facts).into_iter()
+            .filter_map(|(id, _, mbid)| (mbid.is_none() && facts.get(&id).is_some_and(|f| f.released.is_none())).then_some(id))
+            .collect();
+        let mut lookup_failed = false;
+        if !unresolved.is_empty() {
+            match self.track_facts(&unresolved, crate::meta::TrackField::Id).await {
+                Ok(resolved) => facts.extend(resolved),
+                Err(error) => {
+                    lookup_failed = true;
+                    tracing::warn!(?error, "some hidden gems lookups failed");
+                    // Earlier batches may have completed before the error.
+                    facts.extend(self.db().track_facts(&unresolved).await?);
+                }
+            }
         }
+        let top = rank_hidden_recordings(&period, &facts);
+        let mut mine_by_mbid = HashMap::<String, i64>::new();
+        if from != i64::MIN {
+            let all_time = stats::top(&h.entries, |e| Some(e.recording_key()));
+            let all_facts = self.db().track_facts(&all_time.iter().map(|t| t.0).collect::<Vec<_>>()).await?;
+            for (track, plays) in all_time {
+                if let Some(mbid) = all_facts.get(&track).and_then(|f| f.mbid.as_ref()) {
+                    *mine_by_mbid.entry(mbid.clone()).or_default() += i64::from(plays);
+                }
+            }
+        }
+        let mbids: Vec<_> = top.iter().filter_map(|(_, _, mbid)| *mbid).collect();
+        let minimum: HashMap<_, _> = top.iter().filter_map(|&(_, plays, mbid)| {
+            let mbid = mbid?;
+            Some((mbid, mine_by_mbid.get(mbid).copied().unwrap_or(plays)))
+        }).collect();
+        let (pop, popularity_incomplete) = self.popularity_with_minimum("recording", &mbids, &minimum).await?;
+        let mut scored: Vec<(f64, i32, i64, i64)> = Vec::new();
+        let mut mismatched = 0;
+        for (rank, &(track, _, mbid)) in top.iter().enumerate() {
+            let Some(mbid) = mbid else { continue };
+            let mine = minimum[mbid];
+            let Some(&(_, listens)) = pop.get(mbid) else { continue };
+            if listens < mine {
+                mismatched += 1;
+                continue;
+            }
+            scored.push((stats::underrated(rank, mine, listens), track, mine, listens));
+        }
+        let missing = top.len() - scored.len() - mismatched;
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let shown = &scored[..scored.len().min(10)];
         let names = self.names_of(Kind::Track, shown.iter().map(|r| r.1)).await?;
@@ -240,10 +277,18 @@ impl Bot {
             format!("**{}**: {mine} of {all} ListenBrainz listens are yours ({:.0}%)", names[t], percent(*mine as f64, *all as f64))
         });
         let e = embed(format!("Hidden gems ({label})"), numbered(lines));
-        let missing = top.len() - scored.len();
         let mut text = "Alistral's underrated score: your rank plus your share of everyone's listens".to_owned();
         if missing > 0 {
-            text.push_str(&format!("\n{missing} of your top {} tracks have no ListenBrainz stats", top.len()));
+            text.push_str(&format!("\n{missing} of your top {} tracks have no usable ListenBrainz stats", top.len()));
+        }
+        if mismatched > 0 {
+            text.push_str(&format!("\nListenBrainz totals are below your saved play counts for {mismatched} of these recordings."));
+        }
+        if popularity_incomplete {
+            text.push_str("\nSome ListenBrainz totals could not be refreshed.");
+        }
+        if lookup_failed {
+            text.push_str("\nSome recording lookups could not be completed.");
         }
         Ok(footer(e, text))
     }
@@ -251,10 +296,11 @@ impl Bot {
     /// A 0-100 score of how little known your top 50 artists are, and the ranking among members who ran it.
     pub(crate) async fn obscurity(&self, ctx: &Ctx, user: &User, h: &Hist, o: &Opts) -> Result<EmbedBuilder> {
         let (from, label) = since(o, None, "all time");
-        let top: Vec<(i32, u32)> = stats::top(stats::range(&h.entries, from, i64::MAX), h.key(Kind::Artist)).into_iter().take(50).collect();
-        let mbids = self.artist_mbids(&top.iter().map(|t| t.0).collect::<Vec<_>>()).await?;
+        let plays = stats::top(stats::range(&h.entries, from, i64::MAX), |e| h.artist_identity(e)).into_iter()
+            .map(|(id, count)| (id, i64::from(count))).collect();
+        let (top, mbids) = self.ranked_artists(plays, 50).await?;
         let pop = self.popularity("artist", &mbids.values().map(String::as_str).collect::<Vec<_>>()).await?;
-        let mut rows: Vec<(i32, u32, i64)> = top.iter().filter_map(|&(a, n)| Some((a, n, pop.get(mbids.get(&a)?)?.0))).collect();
+        let mut rows: Vec<(i32, u32, i64)> = top.iter().filter_map(|&(a, n)| Some((a, u32::try_from(n).ok()?, pop.get(mbids.get(&a)?)?.0))).collect();
         if rows.is_empty() {
             return Ok(embed(String::new(), format!("None of your artists ({label}) have ListenBrainz stats yet.")));
         }
@@ -290,21 +336,23 @@ impl Bot {
     }
 
     pub(crate) async fn server_iceberg(&self, guild: i64, note: Option<&str>) -> Result<Out> {
-        let Some(top) = self.roster_read(Some(guild), self.db().server_top_artists(guild, 50)).await? else {
+        let Some(top) = self.roster_read(Some(guild), self.db().server_artist_counts(guild)).await? else {
             return Ok(crate::hist::roster_pending().into());
         };
         if top.is_empty() {
             return Ok(reply("No one in this server has listens yet.").into());
         }
         let name = self.guild_names.read().unwrap().get(&guild).cloned().unwrap_or_else(|| "This server".into());
-        self.iceberg_picture(&name, "all time", &top.iter().map(|t| t.0).collect::<Vec<_>>(), "The server's top 50 artists", note).await
+        let (ranked, mbids) = self.ranked_artists(top, 50).await?;
+        let artists: Vec<_> = ranked.into_iter().map(|(id, _)| id).collect();
+        self.iceberg_picture(&name, "all time", &artists, &mbids, "The server's top 50 artists", note).await
     }
 
     /// Plays by the decade your most played tracks came out, as a bar chart.
     pub(crate) async fn decades(&self, ctx: &Ctx, h: &Hist, o: &Opts, note: Option<&str>) -> Result<Out> {
         let (from, label) = since(o, None, "all time");
         let slice = stats::range(&h.entries, from, i64::MAX);
-        let top: Vec<(i32, u32)> = stats::top(slice, |e| Some(e.track)).into_iter().take(500).collect();
+        let top: Vec<(i32, u32)> = stats::top(slice, |e| Some(e.recording_key())).into_iter().take(500).collect();
         let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::RecordingDetails).await?;
         let rows: Vec<(i32, u32)> = top.iter().filter_map(|&(t, n)| facts.get(&t)?.released.filter(|r| *r > 0).map(|r| (r / 10_000, n))).collect();
         let (by_decade, Some(mean)) = stats::decades(&rows) else {
@@ -332,19 +380,19 @@ impl Bot {
         if slice.is_empty() {
             return Ok(embed(String::new(), format!("No listens ({label}).")));
         }
-        let tracks: Vec<i32> = stats::top(slice, |e| Some(e.track)).into_iter().map(|t| t.0).collect();
+        let tracks: Vec<i32> = stats::top(slice, |e| Some(e.recording_key())).into_iter().map(|t| t.0).collect();
         let facts = self.track_facts(&tracks, crate::meta::TrackField::RecordingDetails).await?;
         let len = |t: i32| facts.get(&t).and_then(|f| f.length_ms).filter(|l| *l > 0).map(i64::from);
         let Some((avg, known)) = stats::average_length(slice, len) else {
             return Ok(embed(String::new(), format!("No track lengths found for your listens ({label}) yet.")));
         };
-        let play = |e: &Entry| len(e.track).unwrap_or(avg as i64);
+        let play = |e: &Entry| len(e.recording_key()).unwrap_or(avg as i64);
         let total: i64 = slice.iter().map(play).sum();
         // Silent days of the period count too; only time before the first listen doesn't.
         let span = (now() - from.max(h.entries[0].ts)) as f64 / DAY as f64;
         let mut desc = format!("**{}** ({label}) · {} a day on average", duration(total), duration((total as f64 / span.max(1.0)) as i64));
         for (kind, title) in [(Kind::Artist, "Artists"), (Kind::Track, "Tracks")] {
-            let by = stats::time_by(slice, h.key(kind), play);
+            let by = stats::time_by(slice, |e| if kind == Kind::Track { Some(e.recording_key()) } else { h.artist_identity(e) }, play);
             let shown = &by[..by.len().min(5)];
             let names = self.names_of(kind, shown.iter().map(|r| r.0)).await?;
             desc.push_str(&format!("\n\n**{title} by time**\n{}", numbered(shown.iter().map(|(k, ms)| format!("{}: {}", names[k], duration(*ms))))));
@@ -370,23 +418,124 @@ impl Bot {
 
     /// Your most played tracks ListenBrainz can't link to a MusicBrainz recording, which the id-based stats miss.
     pub(crate) async fn unlinked(&self, h: &Hist) -> Result<EmbedBuilder> {
-        let top: Vec<(i32, u32)> = stats::top(&h.entries, |e| Some(e.track)).into_iter().take(100).collect();
+        let top: Vec<(i32, u32)> = stats::top(&h.entries, |e| Some(e.recording_key())).into_iter().take(100).collect();
         let facts = self.track_facts(&top.iter().map(|t| t.0).collect::<Vec<_>>(), crate::meta::TrackField::Id).await?;
         let missing: Vec<(i32, u32)> = top.iter().copied().filter(|(t, _)| facts.get(t).is_some_and(|f| f.mbid.is_none())).collect();
         if missing.is_empty() {
-            return Ok(embed(String::new(), format!("All of your top {} tracks are linked to MusicBrainz.", top.len())));
+            return Ok(embed(String::new(), format!("All of your top {} tracks have a MusicBrainz recording ID.", top.len())));
         }
         let shown = &missing[..missing.len().min(15)];
         let names = self.names_of(Kind::Track, shown.iter().map(|r| r.0)).await?;
         let lines = shown.iter().map(|(t, n)| format!("**{}**: {n} plays", names[t]));
         let e = embed(format!("Unlinked tracks: {} of your top {}", missing.len(), top.len()), numbered(lines));
-        Ok(footer(e, "ListenBrainz can't match these to MusicBrainz, so hidden gems, decades and listening time skip them. Link them at listenbrainz.org/settings/link-listens"))
+        Ok(footer(e, "The bot has no verified MusicBrainz recording ID for these tracks. Check their mappings at listenbrainz.org/settings/link-listens"))
     }
+}
+
+fn rank_hidden_recordings<'a>(
+    period: &[(i32, u32)], facts: &'a HashMap<i32, crate::db::TrackFacts>,
+) -> Vec<(i32, i64, Option<&'a str>)> {
+    let mut merged = HashMap::<&str, (i32, i64)>::new();
+    let mut ranked = Vec::new();
+    for &(track, plays) in period {
+        let plays = i64::from(plays);
+        if let Some(mbid) = facts.get(&track).and_then(|f| f.mbid.as_deref()) {
+            merged.entry(mbid).and_modify(|(_, count)| *count += plays).or_insert((track, plays));
+        } else {
+            ranked.push((track, plays, None));
+        }
+    }
+    ranked.extend(merged.into_iter().map(|(mbid, (track, plays))| (track, plays, Some(mbid))));
+    ranked.sort_unstable_by_key(|&(track, plays, _)| (std::cmp::Reverse(plays), track));
+    ranked.truncate(200);
+    ranked
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_merges_aliases_before_ranking_and_the_cutoff() {
+        let mut counts: Vec<_> = (1..=200).map(|id| (id, 40)).collect();
+        counts.extend([(201, 30), (202, 25)]);
+        let facts = [201, 202].into_iter().map(|id| (id, crate::db::TrackFacts {
+            mbid: Some("same-recording".into()), length_ms: None, released: None,
+        })).collect();
+        let top = super::rank_hidden_recordings(&counts, &facts);
+        assert_eq!(top.len(), 200);
+        assert_eq!(top[0], (201, 55, Some("same-recording")));
+        assert_eq!(top[1], (1, 40, None));
+    }
+
+    #[tokio::test]
+    async fn hidden_skips_low_ranked_lookups_and_rechecks_stale_counts() -> Result<()> {
+        use crate::lb::{Listen, TrackMetadata};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let name = format!("Hidden shortlist {}", std::process::id());
+        let recording = |i| format!("927e9f07-6f65-4d83-9772-{i:012x}");
+        let listens: Vec<_> = (0..=200).map(|i| Listen {
+            listened_at: 100.0, recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: name.clone(), track_name: format!("Song {i}"),
+                recording_mbid: (i < 200).then(|| recording(i)), ..Default::default()
+            },
+        }).collect();
+        let rows = db.intern(&listens).await?;
+        let entries: Vec<_> = rows.iter().copied().enumerate()
+            .flat_map(|(i, entry)| std::iter::repeat_n(entry, if i < 200 { 2 } else { 1 }))
+            .collect();
+        let history = Hist { listens: entries.len() as i32, entries, artist: HashMap::new(), tz: crate::tz::Tz::new(None) };
+        let response: &'static str = serde_json::json!((0..200).map(|i| serde_json::json!({
+            "recording_mbid": recording(i), "total_listen_count": if i == 1 { 1 } else { 10 }, "total_user_count": 1
+        })).collect::<Vec<_>>()).to_string().leak();
+        let recovered: &'static str = serde_json::json!([{
+            "recording_mbid": recording(1), "total_listen_count": 5, "total_user_count": 1
+        }]).to_string().leak();
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([
+            (200, 20, response), (400, 19, r#"{"error":"fixture recheck failed"}"#),
+            (400, 18, r#"{"error":"fixture first lookup failed"}"#),
+            (200, 17, recovered),
+        ]))).await;
+        let bot = crate::meta::tests::bot(db, crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        for i in [0, 1] {
+            crate::bot::cache_put(&mut bot.popularity_cache.lock().unwrap(), ("recording", recording(i)),
+                crate::bot::CachedPopularity { counts: Some((1, 1)), checked_below_minimum: false },
+                std::time::Instant::now());
+        }
+        let embed = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
+        assert!(embed.description.unwrap().contains("2 of 10 ListenBrainz listens"));
+        assert!(embed.footer.unwrap().text.contains("below your saved play counts for 1 of these recordings"));
+        assert_eq!(bot.popularity("recording", &[&recording(0)]).await?[&recording(0)], (1, 10));
+        let repeated = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
+        assert!(repeated.footer.unwrap().text.contains("below your saved play counts for 1 of these recordings"));
+
+        let key = ("recording", recording(1));
+        bot.popularity_cache.lock().unwrap().get_mut(&key).unwrap().0 -= std::time::Duration::from_secs(61);
+        let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
+        assert!(partial.description.unwrap().contains("2 of 10 ListenBrainz listens"));
+        assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
+        bot.popularity_cache.lock().unwrap().remove(&key);
+        let partial = tokio::time::timeout(std::time::Duration::from_secs(5), bot.hidden(&history, &Opts::default())).await??.build();
+        assert!(partial.description.unwrap().contains("2 of 10 ListenBrainz listens"));
+        assert!(partial.footer.unwrap().text.contains("Some ListenBrainz totals could not be refreshed."));
+
+        crate::bot::cache_put(&mut bot.popularity_cache.lock().unwrap(), key.clone(),
+            crate::bot::CachedPopularity { counts: None, checked_below_minimum: false }, std::time::Instant::now());
+        let recent = bot.hidden(&history, &Opts::default()).await?.build();
+        assert!(recent.footer.unwrap().text.contains("1 of your top 200 tracks have no usable ListenBrainz stats"));
+        bot.popularity_cache.lock().unwrap().get_mut(&key).unwrap().0 -= std::time::Duration::from_secs(61);
+        assert!(bot.popularity("recording", &[&recording(1)]).await?.is_empty());
+        let recovered = bot.hidden(&history, &Opts::default()).await?.build();
+        assert!(recovered.description.unwrap().contains("2 of 5 ListenBrainz listens"));
+        let requests = server.await?;
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|request| request.1 == "/1/popularity/recording"));
+        Ok(())
+    }
 
     #[test]
     fn wording() {

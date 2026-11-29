@@ -36,7 +36,7 @@ The default prefix is `,` (so it doesn't clash with fmbot's `.`), and every comm
 | `,sice` | The server's top artists on an iceberg |
 | `,growth` `,decades` `,clock` | Charts: plays per year or month, by release decade, by weekday and hour |
 | `,lt` | Listening time, from track lengths |
-| `,unlinked` | Your top tracks ListenBrainz can't match to MusicBrainz |
+| `,unlinked` | Your top tracks without a verified MusicBrainz recording ID |
 | `/timezone` | The time zone your days and hours are counted in; suggests the one for your Discord language |
 | `,update` | Fetch your latest listens |
 | `,privacy` | Show or hide yourself in global lists |
@@ -46,7 +46,7 @@ The default prefix is `,` (so it doesn't clash with fmbot's `.`), and every comm
 
 Without an argument, `,w`, `,wa` and `,wt` use the track you are playing. With one, they take `Artist` or `Artist - Name`. The same goes for `,dd`, `,ll` and `,apc`. Commands over a period take `week`, `month`, `quarter`, `half`, `year`, `alltime` or a number of days like `90d`; `,streaks`, `,gaps`, `,discoveries`, `,od`, `,comebacks` and `,movers` also take `artists`, `albums` or `tracks`.
 
-After you log in, the bot downloads your full history from ListenBrainz as an export, which can take a few minutes for large accounts, and then deletes your token. From then on it fetches only new listens. If you import or delete older listens on ListenBrainz, `,update` tells you, and `/login` downloads everything again.
+After you log in, the bot imports your ListenBrainz export and deletes your token once the import is verified. If the import fails, the encrypted token is retained for `,update` to retry. After a successful import, `,update` fetches recent listens and reports a count mismatch if it sees one. Run `/login` for a fresh export after changing older listens.
 
 ## Running it
 

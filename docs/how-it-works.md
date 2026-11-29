@@ -12,15 +12,13 @@ Logging in with a different LB account deletes the old listening data and indexe
 
 The first index downloads the user's full history (`src/ingest.rs`):
 
-1. The bot asks LB for an export ZIP with the user's token, polls until LB finishes it, downloads it to a separate temporary file for the job, and reads the `listens/*.jsonl` files in batches of 5000. Indexes take turns: at most two at a time download, parse (or page through) and write a whole history, so many logins at once don't spike disk and memory. Waiting for LB to build an export doesn't take a turn.
-2. If the export fails, or isn't ready after two hours, the bot falls back to paging through `/1/user/{name}/listens`.
-3. Listens that arrived while the export was being built are fetched by paging from the newest stored timestamp.
+1. The bot requests a full export with the user's token and stores the export ID. It polls at increasing intervals with jitter. After a restart or a retry, it resumes the same job while the export is available. Download attempts share a 30-minute budget.
+2. It streams the ZIP to an unlinked temporary file and imports the monthly JSONL files in batches of 5,000. At most two jobs download and process archives at once. The compressed download limit is 512 MiB and the limit for parsed JSONL is 8 GiB.
+3. The bot fetches a bounded set of listens from the last stored second forward and commits the imported history after its total matches a stable ListenBrainz count. The verification calls share a 60-second budget. If that runs out, a later retry can use the same export. Failed imports can be retried with `,update`.
 
-Paging is tricky when many listens share the same second, which is common after imports. The pager restarts each page one second before the newest listen it has seen and drops overlapping listens by recording ID, or by their names when the ID is missing. If a single second fills a page and the page repeats, the pager logs the gap and moves on.
+Incremental updates normally include the last stored second and reconcile overlapping records by recording MSID and occurrence count, with names as a fallback for older rows. Each pass fetches at most ten pages. If a single second fills a page and prevents progress, the bot reports the gap so the user can request a fresh export. Once the export covers that second, subsequent refreshes can continue after it.
 
-After the first index, `,update`, `,np` and `,wk` fetch only listens newer than `last_ts`. Like fmbot, the bot also does this for everyone at 06:00 and 14:00 UTC, so WhoKnows lists show current counts for people who haven't run a command. Only users whose newest listen is less than 30 days old are refreshed, and these requests wait behind commands. `,update` also compares LB's total listen count with the stored count. If they drift apart, the history was changed on LB (a backdated import or a deletion). The bot doesn't refetch everything on its own, since paging through a whole history is slow and the export needs the user's token again. `,update` tells the user, and `/login` downloads the full history fresh. A constant difference, such as duplicate listens in the same second, is recorded as `count_offset` only if the ListenBrainz total stayed stable during catch-up.
-
-If the bot restarts during an index, that user stays marked as unindexed and keeps their token, and the index starts over on the next boot.
+The bot refreshes active accounts at 06:00 and 14:00 UTC and when commands need recent data. The scheduled refresh covers users who listened in the last 30 days. `,update` compares the totals. Changes that preserve the same total can still require a fresh `/login` export.
 
 ## Matching names so counts line up
 
@@ -42,11 +40,9 @@ Some cases still split or merge wrongly:
 
 ### MusicBrainz ids
 
-Names stay the key, but some commands need to know which MusicBrainz artist or recording an entry is: `,iceberg` and `,hidden` ask LB how popular it is, `,decades` and `,lt` need release dates and track lengths. When a listen's name comes from LB's mapping, the bot also stores the mapping's id on the artist or track (`artists.mbid`, `tracks.mbid`), if the entry has none yet. The first id wins, so two namesakes that share an entry keep the id of whichever came first. Ids are checked to be well-formed UUIDs before they are stored. A track's length from the player (`additional_info.duration_ms` or `duration`) is kept the same way.
+Name-based counters still group normalized names. The bot also stores exact MusicBrainz artist and recording IDs in new history chunks when ListenBrainz supplies them. Popularity, release dates and duration use those identities when available. Recordings with matching names can therefore have different dates, lengths and ListenBrainz totals.
 
-Listens stored before this existed have no ids. A command that needs one looks it up by name with LB's bulk lookup (50 names per request, at most 200 per command, most played first) and stores what it finds. A track LB can't match is marked, so it isn't looked up again. Release dates and lengths come from `/1/metadata/recording` (1000 recordings per request) once per track and are stored in `tracks.released` and `tracks.length_ms` (`src/meta.rs`).
-
-The other name-based paths share these ids. Every bulk lookup, including the one `,c` makes for covers, stores the recording and artist ids it found. Cards and the genre line of `,o` read an artist's or track's stored id instead of searching MusicBrainz or LB by name. Artists who share a name share an entry and so a stored id; an artist card for a playing track therefore looks the artist up by that track first, and uses the stored id for a typed name or when the track doesn't match.
+Older chunks remain readable and can use a name-based lookup for missing IDs. Where known identities conflict, the bot leaves the ambiguous name-based record out of ID-dependent results. A fresh `/login` import can recover IDs that weren't stored for older listens. The bot retries unsuccessful track and artist lookups after a day. Release dates and track lengths come from bulk recording metadata, with player track length as a fallback.
 
 ## Storage
 
@@ -56,13 +52,13 @@ The `artists`, `albums` and `tracks` tables are dictionaries that map normalized
 
 The `user_artists`, `user_albums` and `user_tracks` tables hold one play count per user and entity. Their primary key starts with the entity id, which makes "everyone who played X, sorted by plays" a single index lookup.
 
-The `history` table stores each user's full listen list, used by future time-based commands like streaks and discoveries. Listens are packed in chunks of 4096, and each listen is three varints: the time since the previous listen, the track id and the album id. Each chunk is compressed with zstd (`src/history.rs`). This costs about 5 bytes per listen, so a user with 100,000 listens takes about 1.1 MB in total.
+The `history` table stores each user's full listen list, used by future time-based commands like streaks and discoveries. Listens are packed in chunks of up to 4,096. Each entry stores the time since the previous listen, the track ID and the album ID. Extended chunks also store the exact recording and artist IDs and a fingerprint of the ListenBrainz recording MSID when available. Each chunk is compressed with zstd (`src/history.rs`).
 
 The `guild_members` table lists which registered users are in which Discord server, and `guilds` stores custom prefixes.
 
 Artists and tracks also have a MusicBrainz id, and tracks a length and a first release date (migration 0005). These are stored once per entity and shared by all users, so they cost a few bytes per distinct track, not per listen. Users have a time zone and their last `,obscurity` score.
 
-New listens are written in one transaction. The bot rewrites the last history chunk with the new listens appended and adds the new plays to the three counter tables. A listen whose timestamp isn't newer than the newest stored one is dropped, so fetching the same page twice doesn't double the counts. Artist counts are derived from the tracks, so every track play also counts once for that track's artist.
+New listens are written in one transaction. The bot rewrites the last history chunk with the new listens appended and updates the play counters. When an incremental update includes the last stored second, the bot matches already stored listens by recording MSID and occurrence count, with track and album names as a fallback when an MSID is unavailable. Unmatched listens from that second are added. Artist counts are derived from the tracks, so every track play also counts once for that track's artist.
 
 ## WhoKnows
 
@@ -74,7 +70,7 @@ Server membership comes from Discord. The bot asks for the full member list when
 
 ## Talking to ListenBrainz and MusicBrainz
 
-LB allows 30 requests per 10 seconds per IP, and user tokens don't raise that limit. Each request reserves a slot before sending, updates the available slots from the `X-RateLimit-*` headers, and waits if the window is used up. Commands go before background work. If the first background request in a new window is still waiting for headers, one command can send before the quota is confirmed. Requests that get 429 or a temporary 5xx are retried.
+The bot starts at most one ListenBrainz API request per second and also waits when the server's quota runs out. Commands go before background work. Retries use the same queue. If an export creation response is lost, the bot checks the export list before trying another creation request.
 
 MusicBrainz allows one request per second, so its requests wait in a separate queue. When that queue is more than two seconds long, the bot skips the lookup instead of making the command wait.
 
@@ -119,7 +115,7 @@ Some commands port ideas from [Alistral](https://github.com/RustyNova016/Alistra
 
 `,c`, `,ac` and `,tc` (`/chart albums|artists|tracks`, `src/chart.rs`) rank the user's albums, artists or tracks from their history, like the other history commands, and draw the covers as a grid. They take fmbot's options: a size up to 100 images (`5x4`, at most 20 on a side), a period, `nt` (no titles), `pc` (playcounts), `s` (skip entries without an image), `rainbow` (sort by the covers' average color, which also skips those without one), and for albums `r:2023`, `d:90s` and `ns` (hide singles). Words left over name an artist to filter on. `,aoty` and `,aotd` filter on this year or decade, or the one given.
 
-Covers are found in batches of 50: one bulk `/1/metadata/lookup` of each entry's most played track (and its album), one `/1/metadata/recording` for those recordings' releases, and for the album release filters one `/1/metadata/release_group` for the release date and type. The track's release is the one its ListenBrainz page shows. For an album that release can be a different album (a song heard on a compilation shows its original album), so then the release the lookup matched by album name gives the cover, and the album's date and type count as unknown. A chart with filters or skipping looks through at most the top 200 entries of the period. Like fmbot, a user can make 4 charts per 40 seconds, since all commands share LB's 30 requests per 10 seconds. Cover Art Archive images use 250 or 500px thumbnails. Each chart downloads up to 16 images at once, with a 512 KiB and 1200 pixels per side limit per image. Covers must decode as JPEG or PNG. The bot runs up to two chart jobs at once. When skipping missing images or sorting by color, a failed download leaves room for the next matching entry. A square is 300px, less for big charts so the PNG stays a few MB (10x10 is about 2.3 MB). Artists show the same photos as the cards. A chart fetches at most three photos that aren't cached, because MusicBrainz allows one request a second; the others show the artist's most played album until a later chart caches their photo.
+Covers are found in batches of 50: one bulk `/1/metadata/lookup` of each entry's most played track (and its album), one `/1/metadata/recording` for those recordings' releases, and for the album release filters one `/1/metadata/release_group` for the release date and type. The track's release is the one its ListenBrainz page shows. For an album, the track page can point to a different release group. When the lookup matches the album title and the group IDs differ, the chart uses the matched group's cover, date and type when available. A chart with filters or skipping looks through at most the top 200 entries of the period. Like fmbot, a user can make 4 charts per 40 seconds, and its metadata requests use the shared ListenBrainz request queue. Cover Art Archive images use 250 or 500px thumbnails. Each chart processes up to 24 cover candidates concurrently. Downloads are limited to 512 KiB per image, and images are limited to 1200 pixels per side. Covers must decode as JPEG or PNG. The bot runs up to two chart jobs at once. When skipping missing images or sorting by color, a failed download leaves room for the next matching entry. A square is 300px, less for big charts so the PNG stays a few MB (10x10 is about 2.3 MB). Artists show the same photos as the cards. A chart fetches at most three photos that aren't cached, because MusicBrainz allows one request a second; the others show the artist's most played album until a later chart caches their photo.
 
 The Edit button holds the chart's settings in its id, so it keeps working after a restart. It opens fmbot's settings form, and the form redraws the chart in the same message. Only the person who ran the command can use it. `user:` / a mention shows a server member's chart, with the same member check as `,taste`.
 

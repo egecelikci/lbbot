@@ -139,7 +139,7 @@ impl Bot {
             return Ok(numbers(milestones(stored), typed));
         }
         if field == "goal" && command != "artistpace" {
-            return Ok(numbers(goals(stored + user.count_offset(), false), typed));
+            return Ok(numbers(goals(stored, false), typed));
         }
         let kind = match field {
             "query" => query_kind(command, string("type")),

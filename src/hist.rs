@@ -51,6 +51,10 @@ impl Hist {
         }
     }
 
+    pub(crate) fn artist_identity(&self, entry: &Entry) -> Option<i32> {
+        if entry.artist != 0 { Some(entry.artist) } else { self.artist.get(&entry.track).copied() }
+    }
+
     /// Today's local day number.
     pub(crate) fn today(&self) -> i64 {
         self.tz.day(now())
@@ -297,7 +301,7 @@ impl Bot {
                 Err(e) => return Ok(e.into()),
             },
             Hc::Pace => {
-                let total = h.entries.len() as i64 + user.count_offset();
+                let total = h.entries.len() as i64;
                 let goal = o.number.unwrap_or_else(|| stats::next_goal(total, false));
                 pace_embed("Your pace", &o, total, goal, &h.entries, |_| true)
             }
@@ -612,17 +616,20 @@ impl Bot {
 
     async fn iceberg(&self, ctx: &Ctx, h: &Hist, from: i64, label: &str, note: Option<&str>) -> Result<Out> {
         let slice = stats::range(&h.entries, from, i64::MAX);
-        let artists: Vec<i32> = stats::top(slice, h.key(Kind::Artist)).into_iter().take(50).map(|t| t.0).collect();
-        if artists.is_empty() {
+        let plays = stats::top(slice, |e| h.artist_identity(e)).into_iter()
+            .map(|(id, count)| (id, i64::from(count))).collect();
+        let (ranked, mbids) = self.ranked_artists(plays, 50).await?;
+        if ranked.is_empty() {
             return Ok(reply(format!("No listens ({label}).")).into());
         }
-        self.iceberg_picture(&ctx.name, label, &artists, "Top 50 artists", note).await
+        let artists: Vec<_> = ranked.into_iter().map(|(id, _)| id).collect();
+        self.iceberg_picture(&ctx.name, label, &artists, &mbids, "Top 50 artists", note).await
     }
 
-    /// `artists` on the iceberg picture by how many ListenBrainz users listened to them. Their ids come from the
-    /// database or one lookup (see `meta`), the counts from `/1/popularity/artist`.
-    pub(crate) async fn iceberg_picture(&self, title: &str, label: &str, artists: &[i32], what: &str, note: Option<&str>) -> Result<Out> {
-        let mbids = self.artist_mbids(artists).await?;
+    /// Draw ranked artists with their already resolved MusicBrainz IDs.
+    pub(crate) async fn iceberg_picture(
+        &self, title: &str, label: &str, artists: &[i32], mbids: &HashMap<i32, String>, what: &str, note: Option<&str>,
+    ) -> Result<Out> {
         let counts = self.popularity("artist", &mbids.values().map(String::as_str).collect::<Vec<_>>()).await?;
         let names = self.db().names(Kind::Artist, artists).await?;
         let mut tiers: Vec<Vec<String>> = vec![Vec::new(); stats::TIERS.len()];

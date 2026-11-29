@@ -2,13 +2,13 @@
 //! listens (`Db::intern`); what's missing is looked up by name the first time a command needs it, and stored.
 //! Popularity changes, so it is only cached in memory, for a day like the card images.
 
-use std::collections::HashMap;
+use std::{collections::{HashMap, HashSet}, time::Duration};
 
 use anyhow::Result;
 use serde_json::Value;
 
 use crate::{
-    bot::{Bot, cache_get, cache_put},
+    bot::{Bot, CachedPopularity, cache_put},
     db::{Kind, TrackFacts},
     lb::{artist_key, uuid},
 };
@@ -30,19 +30,22 @@ impl Bot {
     pub(crate) async fn track_facts(&self, tracks: &[i32], field: TrackField) -> Result<HashMap<i32, TrackFacts>> {
         let (db, lb) = (self.db(), &self.ingest.lb);
         let facts = db.track_facts(tracks).await?;
-        let unknown: Vec<i32> =
-            tracks.iter().copied().filter(|t| facts.get(t).is_some_and(|f| f.mbid.is_none() && f.released.is_none())).take(LOOKUPS).collect();
-        if !unknown.is_empty() {
-            let names = db.name_parts(Kind::Track, &unknown).await?;
-            for chunk in unknown.chunks(50) {
-                let items: Vec<(&str, &str, Option<&str>)> =
-                    chunk.iter().map(|t| names.get(t).map_or(("", "", None), |(a, n)| (a.as_str(), n.as_str(), None))).collect();
-                let found = lb.lookup_many(&items).await?;
-                self.save_found(chunk, &found).await?;
-                // A track LB can't match is marked as looked up, so it isn't asked again.
-                let missed: Vec<i32> = chunk.iter().zip(&found).filter(|(_, r)| uuid(&r["recording_mbid"]).is_none()).map(|(t, _)| *t).collect();
-                db.set_track_mbids(&missed, &vec![None; missed.len()]).await?;
-            }
+        let unresolved: Vec<i32> = tracks.iter().copied()
+            .filter(|t| facts.get(t).is_some_and(|f| f.mbid.is_none() && f.released.is_none())).collect();
+        let names = if unresolved.is_empty() { HashMap::new() } else { db.name_parts(Kind::Track, &unresolved).await? };
+        let unknown: Vec<_> = unresolved.into_iter().filter_map(|id| {
+            let (artist, track) = names.get(&id)?;
+            crate::lb::lookup_release(artist, track, None)?;
+            Some((id, (artist.as_str(), track.as_str(), None)))
+        }).take(LOOKUPS).collect();
+        for chunk in unknown.chunks(50) {
+            let (ids, items): (Vec<_>, Vec<_>) = chunk.iter().copied().unzip();
+            let found = lb.lookup_many(&items).await?;
+            self.save_found(&ids, &found).await?;
+            // A valid request with no usable match gets a retry delay, including rejected credits.
+            let retry: Vec<i32> = ids.iter().zip(&found)
+                .filter(|(_, r)| uuid(&r["recording_mbid"]).is_none()).map(|(&id, _)| id).collect();
+            db.retry_track_lookups_later(&retry).await?;
         }
         let facts = if unknown.is_empty() { facts } else { db.track_facts(tracks).await? };
         if matches!(field, TrackField::Id) {
@@ -67,24 +70,54 @@ impl Bot {
         db.track_facts(tracks).await
     }
 
+    /// Fold resolved aliases together before applying a limit to personal artist rankings.
+    pub(crate) async fn ranked_artists(
+        &self, counts: Vec<(i32, i64)>, limit: usize,
+    ) -> Result<(Vec<(i32, i64)>, HashMap<i32, String>)> {
+        let ids: Vec<_> = counts.iter().map(|&(id, _)| id).collect();
+        let mbids = self.artist_mbids(&ids).await?;
+        let mut merged = HashMap::<&str, (i32, i64)>::new();
+        let mut ranked = Vec::new();
+        for (id, count) in counts {
+            if let Some(mbid) = mbids.get(&id) {
+                merged.entry(mbid).and_modify(|(_, total)| *total += count).or_insert((id, count));
+            } else {
+                ranked.push((id, count));
+            }
+        }
+        ranked.extend(merged.into_values());
+        ranked.sort_unstable_by_key(|&(id, count)| (std::cmp::Reverse(count), id));
+        ranked.truncate(limit);
+        let mbids = ranked.iter().filter_map(|&(id, _)| Some((id, mbids.get(&id)?.clone()))).collect();
+        Ok((ranked, mbids))
+    }
+
     /// MusicBrainz ids of `artists`. Up to `LOOKUPS` artists without one are looked up by their most played track;
     /// the ones found are stored. Artists LB can't match are left out (and tried again next time).
     pub(crate) async fn artist_mbids(&self, artists: &[i32]) -> Result<HashMap<i32, String>> {
         let (db, lb) = (self.db(), &self.ingest.lb);
         let known = db.artist_mbids(artists).await?;
-        let missing: Vec<i32> = artists.iter().copied().filter(|a| !known.contains_key(a)).take(LOOKUPS).collect();
+        let missing: Vec<i32> = artists.iter().copied().filter(|a| !known.contains_key(a)).collect();
         if missing.is_empty() {
             return Ok(known);
         }
-        let top = db.artist_top_tracks(&missing).await?;
-        let pairs: Vec<(i32, i32)> = missing.iter().filter_map(|a| Some((*a, *top.get(a)?))).collect();
-        let names = db.name_parts(Kind::Track, &pairs.iter().map(|p| p.1).collect::<Vec<_>>()).await?;
-        for chunk in pairs.chunks(50) {
-            let items: Vec<(&str, &str, Option<&str>)> =
-                chunk.iter().map(|(_, t)| names.get(t).map_or(("", "", None), |(a, n)| (a.as_str(), n.as_str(), None))).collect();
+        let top = db.artist_lookup_tracks(&missing).await?;
+        let names = db.name_parts(Kind::Track, &top.values().copied().collect::<Vec<_>>()).await?;
+        let candidates: Vec<_> = missing.into_iter().filter_map(|artist_id| {
+            let track_id = *top.get(&artist_id)?;
+            let (artist, track) = names.get(&track_id)?;
+            crate::lb::lookup_release(artist, track, None)?;
+            Some((artist_id, track_id, (artist.as_str(), track.as_str(), None)))
+        }).take(LOOKUPS).collect();
+        if candidates.is_empty() {
+            return Ok(known);
+        }
+        for chunk in candidates.chunks(50) {
+            let items: Vec<_> = chunk.iter().map(|&(_, _, item)| item).collect();
             let found = lb.lookup_many(&items).await?;
-            // A miss doesn't mark the track: it was looked up for its artist, not for itself.
-            self.save_found(&chunk.iter().map(|p| p.1).collect::<Vec<_>>(), &found).await?;
+            self.save_found(&chunk.iter().map(|&(_, track, _)| track).collect::<Vec<_>>(), &found).await?;
+            // Only names that still have no artist ID receive a retry delay.
+            db.retry_artist_lookups_later(&chunk.iter().map(|&(artist, _, _)| artist).collect::<Vec<_>>()).await?;
         }
         // What the database kept: an id stored meanwhile (by a listen) wins over this lookup's.
         db.artist_mbids(artists).await
@@ -154,35 +187,63 @@ impl Bot {
     /// LB-wide (listeners, listens) of artists or recordings (`entity`: "artist", "recording") by id. Ids LB has
     /// no stats for yet are left out; that is cached too.
     pub(crate) async fn popularity(&self, entity: &'static str, mbids: &[&str]) -> Result<HashMap<String, (i64, i64)>> {
+        self.popularity_with_minimum(entity, mbids, &HashMap::new()).await.map(|(counts, _)| counts)
+    }
+
+    pub(crate) async fn popularity_with_minimum(
+        &self, entity: &'static str, mbids: &[&str], minimum: &HashMap<&str, i64>,
+    ) -> Result<(HashMap<String, (i64, i64)>, bool)> {
+        const MISMATCH_RECHECK_DELAY: Duration = Duration::from_secs(60);
         let mut out = HashMap::new();
         let mut missing = Vec::new();
+        let mut rechecks = HashSet::new();
         {
             let cache = self.popularity_cache.lock().unwrap();
-            for m in mbids {
-                match cache_get(&cache, &(entity, (*m).to_owned())) {
-                    Some(Some(v)) => {
-                        out.insert((*m).to_owned(), v);
+            for &id in mbids {
+                let key = (entity, id.to_owned());
+                let minimum = minimum.get(id).copied().unwrap_or(0);
+                if let Some((at, entry)) = cache.get(&key).filter(|(at, _)| at.elapsed() < crate::bot::ART_TTL) {
+                    let within_recheck_delay = at.elapsed() < MISMATCH_RECHECK_DELAY;
+                    match entry.counts {
+                        Some(counts) if counts.1 >= minimum || (entry.checked_below_minimum && within_recheck_delay) => {
+                            out.insert(key.1, counts);
+                            continue;
+                        }
+                        None if minimum <= 0 || within_recheck_delay => continue,
+                        _ => {}
                     }
-                    Some(None) => {}
-                    None => missing.push(*m),
+                    rechecks.insert(id);
                 }
+                missing.push(id);
             }
         }
         missing.sort_unstable();
         missing.dedup();
+        let mut incomplete = false;
         for chunk in missing.chunks(1000) {
-            let got = self.ingest.lb.popularity(entity, chunk).await?;
+            let got = match self.ingest.lb.popularity(entity, chunk).await {
+                Ok(counts) => counts,
+                Err(error) if chunk.iter().any(|id| rechecks.contains(id))
+                    || out.iter().any(|(id, &(_, plays))| minimum.get(id.as_str()).is_some_and(|&min| plays >= min)) =>
+                {
+                    tracing::warn!(?error, "popularity refresh failed");
+                    incomplete = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let now = std::time::Instant::now();
             let mut cache = self.popularity_cache.lock().unwrap();
-            for m in chunk {
-                let v = got.get(*m).copied();
-                cache_put(&mut cache, (entity, (*m).to_owned()), v, now);
-                if let Some(v) = v {
-                    out.insert((*m).to_owned(), v);
+            for &id in chunk {
+                let counts = got.get(id).copied();
+                let checked_below_minimum = counts.is_some_and(|(_, plays)| plays < minimum.get(id).copied().unwrap_or(0));
+                cache_put(&mut cache, (entity, id.to_owned()), CachedPopularity { counts, checked_below_minimum }, now);
+                if let Some(counts) = counts {
+                    out.insert(id.to_owned(), counts);
                 }
             }
         }
-        Ok(out)
+        Ok((out, incomplete))
     }
 }
 
@@ -246,6 +307,73 @@ pub(crate) mod tests {
     /// Needs Postgres. The first call looks names up and fetches facts once; after that everything comes from the
     /// database or the cache, with no requests.
     #[tokio::test]
+    async fn invalid_artist_lookup_names_do_not_consume_the_budget() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let user = db.upsert_user(408, "artist-lookup-budget", "token").await?;
+        let prefix = format!("Artist Lookup {}", std::process::id());
+        let listens: Vec<_> = (0..202).map(|i| Listen {
+            listened_at: 100.0,
+            recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: format!("{prefix} {i}"),
+                track_name: if i < 200 { "x".repeat(250) } else { "Song".into() },
+                ..Default::default()
+            },
+        }).collect();
+        let mut entries = db.intern(&listens).await?;
+        let by_track = db.track_artists(&entries.iter().map(|e| e.track).collect::<Vec<_>>()).await?;
+        let artists: Vec<_> = entries.iter().map(|e| by_track[&e.track]).collect();
+        let mut long = listens[201].clone();
+        long.track_metadata.track_name = "x".repeat(250);
+        let popular = db.intern(&[long]).await?[0];
+        entries.extend([popular; 2]);
+        db.store(user, entries, true).await?;
+        let mbid = "ba3c03a1-3afd-4020-8b7c-1ed9de733e76";
+        let response = leak(format!(r#"[{{"index":0,"artist_credit_name":"Wrong Artist","artist_mbids":["{mbid}"],"recording_mbid":"d08a3fd4-93c4-49fc-b3ac-827c543124c0"}},{{"index":1,"artist_credit_name":"{prefix} 201","artist_mbids":["{mbid}"],"recording_mbid":"d08a3fd4-93c4-49fc-b3ac-827c543124c0"}}]"#));
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, response)]))).await;
+        let bot = bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        for _ in 0..2 {
+            let ids = bot.artist_mbids(&artists).await?;
+            assert_eq!(ids.get(&artists[201]).map(String::as_str), Some(mbid));
+            assert!(!ids.contains_key(&artists[200]));
+        }
+        assert_eq!(server.await?.len(), 1);
+        db.delete_user(user).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_names_and_rejected_matches_do_not_starve_valid_tracks() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let artist = format!("Lookup budget {}", std::process::id());
+        let candidates: Vec<_> = (0..202).map(|i| Listen {
+            listened_at: 1.0,
+            recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: artist.clone(),
+                track_name: if i < 200 { format!("{}{i}", "x".repeat(250)) } else { format!("Track {i}") },
+                ..Default::default()
+            },
+        }).collect();
+        let rows = db.intern(&candidates).await?;
+        let tracks: Vec<_> = rows.iter().map(|e| e.track).collect();
+        let rec = "246b0907-6058-4adf-9ca7-cd4f5d068345";
+        let response = leak(format!(r#"[{{"index":0,"artist_credit_name":"Another Artist","recording_mbid":"{rec}"}},{{"index":1,"artist_credit_name":"{artist}","recording_mbid":"{rec}"}}]"#));
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(Box::new([(200, 20, response)]))).await;
+        let bot = bot(db, crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        for _ in 0..2 {
+            let facts = bot.track_facts(&tracks, TrackField::Id).await?;
+            assert_eq!(facts[&tracks[201]].mbid.as_deref(), Some(rec));
+            assert_eq!(facts[&tracks[200]].mbid, None);
+        }
+        assert_eq!(server.await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn looks_up_once_then_reads_what_it_stored() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -268,6 +396,7 @@ pub(crate) mod tests {
             // LB matches the first and third track; it has no facts yet for the third.
             (200, 10, leak(format!(
                 r#"[{{"index": 0, "artist_credit_name": "{artist}", "artist_mbids": ["{artist_mbid}"], "recording_mbid": "{rec}"}},
+                    {{"index": 1}},
                     {{"index": 2, "artist_credit_name": "{artist}", "artist_mbids": ["{artist_mbid}"], "recording_mbid": "{new_rec}"}}]"#
             ))),
             (200, 10, leak(format!(r#"{{"{rec}": {{"recording": {{"length": 238000, "first_release_date": "1994-08-22"}}, "release": {{}}}}}}"#))),
@@ -282,7 +411,7 @@ pub(crate) mod tests {
         assert_eq!(ids[&found].released, None);
         let mut facts = bot.track_facts(&[found, missing, new], TrackField::RecordingDetails).await?;
         assert_eq!(facts[&found], TrackFacts { mbid: Some(rec.into()), length_ms: Some(238_000), released: Some(19_940_822) });
-        assert_eq!(facts[&missing], TrackFacts { mbid: None, length_ms: Some(0), released: Some(0) }, "marked as looked up");
+        assert_eq!(facts[&missing], TrackFacts { mbid: None, length_ms: None, released: Some(0) }, "temporarily cached as unmatched");
         assert_eq!(facts.remove(&new), Some(TrackFacts { mbid: Some(new_rec.into()), length_ms: None, released: None }), "left to ask again");
         let artist_id = bot.db().track_artists(&[found]).await?[&found];
         assert_eq!(bot.artist_mbids(&[artist_id]).await?[&artist_id], artist_mbid, "stored by the track lookup");

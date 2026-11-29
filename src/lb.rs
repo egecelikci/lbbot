@@ -1,5 +1,4 @@
-//! ListenBrainz API client. Every request goes through one gate and follows the X-RateLimit headers:
-//! normal user tokens don't raise the limit, which is 30 requests per 10 s per IP.
+//! ListenBrainz API client. Pace requests at one per second and respect server quota headers.
 
 use std::{
     collections::HashMap,
@@ -50,6 +49,8 @@ pub struct Lb {
     /// Requests left in the current window, and when the window ends.
     gate: Mutex<Quota>,
     quota_changed: Notify,
+    request_interval: Duration,
+    lb_next: Mutex<Instant>,
     commands_waiting: AtomicUsize,
     /// The operator's own LB token (`LB_TOKEN`), for metadata endpoints that require one. Users' tokens
     /// are only used for their own export.
@@ -75,7 +76,7 @@ pub struct TrackMetadata {
     pub artist_name: String,
     pub track_name: String,
     pub release_name: Option<String>,
-    /// MusicBrainz ids from LB's mapping, only when the name above came from the same mapping.
+    /// MusicBrainz ids from the server-resolved mapping.
     pub artist_mbid: Option<String>,
     pub recording_mbid: Option<String>,
     /// Track length the player sent.
@@ -106,7 +107,7 @@ impl From<RawMetadata> for TrackMetadata {
             .unwrap_or_else(|| r.artist_name.clone());
         let mapped_track = named(&r.mbid_mapping["recording_name"]);
         let artist_mbid = named(&r.mbid_mapping["artists"][0]["artist_credit_name"]).and_then(|_| uuid(&r.mbid_mapping["artists"][0]["artist_mbid"]));
-        let recording_mbid = mapped_track.as_ref().and_then(|_| uuid(&r.mbid_mapping["recording_mbid"]));
+        let recording_mbid = uuid(&r.mbid_mapping["recording_mbid"]);
         let track = mapped_track.unwrap_or(r.track_name);
         // Players send `duration_ms`, or `duration` in seconds.
         let info = &r.additional_info;
@@ -220,6 +221,8 @@ pub struct Export {
     /// Another app may have asked for a date-ranged export; both `None` = full history.
     pub start_time: Option<i64>,
     pub end_time: Option<i64>,
+    pub created: Option<String>,
+    pub available_until: Option<String>,
 }
 
 /// While a command request waits, background work (index, export) gives it the turn.
@@ -310,7 +313,8 @@ impl Lb {
             .build()
             .expect("reqwest client");
         let base = Url::parse(base).expect("valid base url");
-        Self { http, base, gate: Mutex::new(Quota { remaining: None, reset: Instant::now(), window: 0, extra_probe: false }), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
+        let request_interval = if cfg!(test) && base.scheme() == "http" { Duration::ZERO } else { Duration::from_secs(1) };
+        Self { http, base, request_interval, lb_next: Mutex::new(Instant::now()), gate: Mutex::new(Quota { remaining: None, reset: Instant::now(), window: 0, extra_probe: false }), quota_changed: Notify::new(), commands_waiting: AtomicUsize::new(0), service_token, mb_next: Mutex::new(Instant::now()) }
     }
 
     /// Path segments are encoded one by one: MusicBrainz usernames can contain `/`, `?` and `#`.
@@ -337,7 +341,13 @@ impl Lb {
 
     /// Waits for quota and sends the request; retries on 429 and transient 5xx errors.
     async fn send(&self, req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>) -> Result<Response> {
-        for attempt in 0..5u32 {
+        self.send_with_attempts(req, prio, last_failure, 5).await
+    }
+
+    async fn send_with_attempts(
+        &self, req: RequestBuilder, prio: Prio, last_failure: &mut Option<RequestFailure>, attempts: u32,
+    ) -> Result<Response> {
+        for attempt in 0..attempts {
             let waiting = (prio == Prio::Command).then(|| {
                 self.commands_waiting.fetch_add(1, Ordering::Relaxed);
                 Waiting(&self.commands_waiting)
@@ -350,9 +360,20 @@ impl Lb {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                if let Some(window) = gate.reserve(Instant::now(), prio) {
+                let now = Instant::now();
+                let mut next = self.lb_next.lock().await;
+                if now < *next {
+                    let at = *next;
+                    drop(next);
+                    drop(gate);
+                    tokio::time::sleep_until(at).await;
+                    continue;
+                }
+                if let Some(window) = gate.reserve(now, prio) {
+                    *next = now + self.request_interval;
                     break window;
                 }
+                drop(next);
                 let until = gate.reset;
                 drop(gate);
                 tokio::select! {
@@ -378,7 +399,7 @@ impl Lb {
                             self.quota_changed.notify_waiters();
                         }
                     }
-                    if attempt == 4 {
+                    if attempt + 1 == attempts {
                         return Err(e.into());
                     }
                     tracing::warn!(error = %e, "listenbrainz request failed, retrying");
@@ -388,20 +409,26 @@ impl Lb {
             };
             let status = resp.status();
             // The caller's fetch deadline can interrupt a retry after an upstream failure.
-            *last_failure = status.is_server_error().then_some(RequestFailure::Http(status));
+            *last_failure = (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS).then_some(RequestFailure::Http(status));
             let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-            let reset_in = header("x-ratelimit-reset-in").unwrap_or(10);
+            let reset_in = header("x-ratelimit-reset-in").or_else(|| {
+                let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+                Some(header("x-ratelimit-reset")?.saturating_sub(epoch))
+            }).unwrap_or(10);
             let reset = Instant::now() + Duration::from_secs(reset_in.max(1));
             if status == StatusCode::TOO_MANY_REQUESTS {
                 self.gate.lock().await.rate_limited(reset);
                 self.quota_changed.notify_waiters();
+                if attempt + 1 == attempts {
+                    return Ok(resp);
+                }
                 continue;
             }
             let remaining = header("x-ratelimit-remaining").unwrap_or(1).min(u64::from(u32::MAX)) as u32;
             self.gate.lock().await.observe(window, remaining, reset);
             self.quota_changed.notify_waiters();
             match status {
-                s if s.is_server_error() && attempt < 4 => {
+                s if s.is_server_error() && attempt + 1 < attempts => {
                     tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
                     continue;
                 }
@@ -424,6 +451,11 @@ impl Lb {
             // LB answers 204 with an empty body when it has no stats for the user yet.
             if status == StatusCode::NO_CONTENT {
                 return Ok(Value::Null);
+            }
+            if let Err(error) = resp.error_for_status_ref() {
+                let detail = resp.text().await.ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                let detail = detail.as_ref().and_then(|body| body["error"].as_str()).unwrap_or("unknown error");
+                return Err(error).context(format!("listenbrainz {status}: {detail}"));
             }
             let text = resp.text().await?;
             match serde_json::from_str::<Value>(&text) {
@@ -500,10 +532,24 @@ impl Lb {
         &self, user: &str, after: i64, prio: Prio, last_failure: &mut Option<RequestFailure>,
     ) -> Result<Vec<Listen>> {
         // min_ts=0 counts as "not given" on LB and returns the newest listens; 1 covers the whole history.
-        let query = [("count", PAGE as i64), ("min_ts", after.max(1))];
-        let req = self.req_query(Method::GET, &["1", "user", user, "listens"], &query, None);
+        self.listen_page(user, &[("count", PAGE as i64), ("min_ts", after.max(1))], prio, last_failure).await
+    }
+
+    pub(crate) async fn newest_listen_page(
+        &self, user: &str, prio: Prio, last_failure: &mut Option<RequestFailure>,
+    ) -> Result<Vec<Listen>> {
+        self.listen_page(user, &[("count", PAGE as i64)], prio, last_failure).await
+    }
+
+    async fn listen_page(
+        &self, user: &str, query: &[(&str, i64)], prio: Prio, last_failure: &mut Option<RequestFailure>,
+    ) -> Result<Vec<Listen>> {
+        let req = self.req_query(Method::GET, &["1", "user", user, "listens"], query, None);
         let body = self.json_tracking_failure(req, prio, last_failure).await?;
-        Ok(serde_json::from_value(body["payload"]["listens"].clone())?)
+        let listens: Vec<Listen> = serde_json::from_value(body["payload"]["listens"].clone())?;
+        anyhow::ensure!(listens.len() <= PAGE && listens.iter().all(|listen| listen.listened_at >= 1.0),
+            "invalid listen page");
+        Ok(listens)
     }
 
     pub async fn listen_count(&self, user: &str, prio: Prio) -> Result<i64> {
@@ -531,13 +577,16 @@ impl Lb {
 
     /// MusicBrainz mapping from names (same fields as `mbid_mapping`); an empty object when nothing is found.
     pub async fn lookup(&self, artist: &str, recording: &str, release: Option<&str>) -> Result<Value> {
+        let Some(release) = lookup_release(artist, recording, release) else { return Ok(Value::Null) };
         let mut url = self.url(&["1", "metadata", "lookup", ""], &[]);
         url.query_pairs_mut().append_pair("artist_name", artist).append_pair("recording_name", recording);
         if let Some(r) = release {
             url.query_pairs_mut().append_pair("release_name", r);
         }
         let req = self.http.get(url).header("Authorization", format!("Token {}", self.service_token));
-        self.json(req, Prio::Command).await
+        let result = self.json(req, Prio::Command).await?;
+        anyhow::ensure!(result.is_object(), "lookup: expected a result object");
+        Ok(result)
     }
 
     /// MusicBrainz ws/2 request; keeps to the 1 request/s per IP queue. Reading needs no credentials.
@@ -632,7 +681,7 @@ impl Lb {
         url.query_pairs_mut().append_pair("recording_mbids", &mbids.join(",")).append_pair("inc", "release");
         let req = self.http.get(url).header("Authorization", format!("Token {}", self.service_token));
         let body = self.json(req, Prio::Command).await?;
-        Ok(body.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v["release"].clone())).collect())
+        Ok(body.as_object().context("metadata: expected an MBID-keyed object")?.iter().map(|(k, v)| (k.clone(), v["release"].clone())).collect())
     }
 
     /// Release groups (`type` such as Album or Single, first release `date`, cover) for up to 50 ids, by id.
@@ -644,26 +693,21 @@ impl Lb {
         url.query_pairs_mut().append_pair("release_group_mbids", &mbids.join(","));
         let req = self.http.get(url).header("Authorization", format!("Token {}", self.service_token));
         let body = self.json(req, Prio::Command).await?;
-        Ok(body.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v["release_group"].clone())).collect())
+        Ok(body.as_object().context("metadata: expected an MBID-keyed object")?.iter().map(|(k, v)| (k.clone(), v["release_group"].clone())).collect())
     }
 
     /// MusicBrainz mappings of up to 50 `(artist, track, album)` names in one request, in the same order. `Null` when
     /// unmatched, or when the match is credited to another artist (a wrong mapping).
     pub async fn lookup_many(&self, items: &[(&str, &str, Option<&str>)]) -> Result<Vec<Value>> {
-        let len = |s: &str| s.chars().count();
-        // LB refuses the whole request if one item is empty or over 250 characters; a long album is left out, the rest stay unmatched.
-        let sent: Vec<(usize, Value)> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, (a, t, _))| !a.is_empty() && !t.is_empty() && len(a) + len(t) <= 250)
-            .map(|(i, &(a, t, album))| {
-                let mut v = serde_json::json!({"artist_name": a, "recording_name": t});
-                if let Some(r) = album.filter(|r| !r.is_empty() && len(a) + len(t) + len(r) <= 250) {
-                    v["release_name"] = r.into();
-                }
-                (i, v)
-            })
-            .collect();
+        anyhow::ensure!(items.len() <= 50, "too many metadata lookups");
+        let sent: Vec<(usize, Value)> = items.iter().enumerate().filter_map(|(i, &(artist, track, album))| {
+            let release = lookup_release(artist, track, album)?;
+            let mut v = serde_json::json!({"artist_name": artist, "recording_name": track});
+            if let Some(release) = release {
+                v["release_name"] = release.into();
+            }
+            Some((i, v))
+        }).collect();
         let mut out = vec![Value::Null; items.len()];
         if sent.is_empty() {
             return Ok(out);
@@ -675,8 +719,18 @@ impl Lb {
             .header("Authorization", format!("Token {}", self.service_token))
             .json(&serde_json::json!({ "recordings": recordings }));
         // Results carry the request's `index`.
-        for r in self.json(req, Prio::Command).await?.as_array().into_iter().flatten() {
-            let Some(&(i, _)) = r["index"].as_u64().and_then(|i| sent.get(i as usize)) else { continue };
+        let body = self.json(req, Prio::Command).await?;
+        let rows = body.as_array().context("lookup: expected a result array")?;
+        let mut seen = vec![false; sent.len()];
+        for r in rows {
+            let index = r["index"].as_u64().and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n < sent.len()).context("lookup: invalid result index")?;
+            anyhow::ensure!(!std::mem::replace(&mut seen[index], true), "lookup: duplicate result index");
+            let i = sent[index].0;
+            if r["recording_mbid"].is_null() {
+                out[i] = r.clone();
+                continue;
+            }
             let credit = artist_key(r["artist_credit_name"].as_str().unwrap_or_default()).to_lowercase();
             let name = items[i].0.to_lowercase();
             // The whole credit, or the first of several credited artists followed by a separator (a word one, or a
@@ -689,6 +743,7 @@ impl Lb {
                 out[i] = r.clone();
             }
         }
+        anyhow::ensure!(seen.iter().all(|&present| present), "lookup: missing results");
         Ok(out)
     }
 
@@ -700,7 +755,7 @@ impl Lb {
             .header("Authorization", format!("Token {}", self.service_token))
             .json(&serde_json::json!({ "recording_mbids": mbids, "inc": "release" }));
         let body = self.json(req, Prio::Command).await?;
-        Ok(body.as_object().into_iter().flatten().map(|(k, v)| (k.to_ascii_lowercase(), RecordingFacts::from(v))).collect())
+        Ok(body.as_object().context("metadata: expected an MBID-keyed object")?.iter().map(|(k, v)| (k.to_ascii_lowercase(), RecordingFacts::from(v))).collect())
     }
 
     /// LB-wide `(listeners, listens)` of up to 1000 artists or recordings (`entity`: "artist", "recording"), by id.
@@ -709,12 +764,23 @@ impl Lb {
         let key = format!("{entity}_mbid");
         let req = self.http.post(self.url(&["1", "popularity", entity], &[])).json(&serde_json::json!({ format!("{key}s"): mbids }));
         let body = self.json(req, Prio::Command).await?;
-        Ok(body
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| Some((c[&key].as_str()?.to_ascii_lowercase(), (c["total_user_count"].as_i64()?, c["total_listen_count"].as_i64()?))))
-            .collect())
+        let rows = body.as_array().context("popularity: expected a result array")?;
+        anyhow::ensure!(rows.len() == mbids.len(), "popularity: unexpected number of results");
+        let mut counts = HashMap::new();
+        for (row, expected) in rows.iter().zip(mbids) {
+            let id = row[&key].as_str().context("popularity: missing MBID")?;
+            anyhow::ensure!(id.eq_ignore_ascii_case(expected), "popularity: unexpected MBID");
+            match (row.get("total_user_count"), row.get("total_listen_count")) {
+                (Some(Value::Null), Some(Value::Null)) => {}
+                (Some(users), Some(listens)) => {
+                    let users = users.as_i64().filter(|n| *n >= 0).context("popularity: invalid user count")?;
+                    let listens = listens.as_i64().filter(|n| *n >= 0).context("popularity: invalid listen count")?;
+                    counts.insert(id.to_ascii_lowercase(), (users, listens));
+                }
+                _ => bail!("popularity: missing counts"),
+            }
+        }
+        Ok(counts)
     }
 
     /// Cover of the artist's most popular album; LB/MB have no artist photos.
@@ -724,40 +790,100 @@ impl Lb {
         Ok(body.as_array().into_iter().flatten().find_map(|rg| cover_url(&rg["release_group"])))
     }
 
-    /// A full-history export still being built, or a new one. Completed exports aren't reused: they can predate
-    /// an import, and `/login` is how a user asks for a fresh download.
-    pub async fn export(&self, token: &str) -> Result<i64> {
+    async fn exports(&self, token: &str) -> Result<Vec<Export>> {
         let list = self.json(self.req(Method::GET, &["1", "export", "list"], Some(token)), Prio::Background).await?;
-        let list: Vec<Export> = serde_json::from_value(list)?;
-        let full = |e: &&Export| matches!(e.status.as_str(), "waiting" | "in_progress") && e.start_time.is_none() && e.end_time.is_none();
-        if let Some(e) = list.iter().find(full) {
-            return Ok(e.export_id);
-        }
-        let created = self.json(self.req(Method::POST, &["1", "export", ""], Some(token)), Prio::Background).await?;
-        Ok(serde_json::from_value::<Export>(created)?.export_id)
+        Ok(serde_json::from_value(list)?)
     }
 
-    pub async fn export_status(&self, token: &str, id: i64) -> Result<String> {
+    /// Reuse a pending full export, or create one for this import.
+    pub async fn export(&self, token: &str, resume_since: Option<i64>) -> Result<i64> {
+        let full = |e: &Export| e.start_time.is_none() && e.end_time.is_none();
+        let pending = |e: &Export| matches!(e.status.as_str(), "waiting" | "in_progress");
+        let list = self.exports(token).await?;
+        if let Some(e) = list.iter().find(|e| full(e) && pending(e)) {
+            return Ok(e.export_id);
+        }
+        if let Some(since) = resume_since
+            && let Some(e) = list.iter().find(|e| full(e) && e.status == "completed"
+                && e.created.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t.as_second() >= since)
+                && e.available_until.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok()).is_some_and(|t| t > jiff::Timestamp::now()))
+        {
+            return Ok(e.export_id);
+        }
+        anyhow::ensure!(!list.iter().any(pending), "a date-ranged ListenBrainz export is already pending");
+        let req = self.req(Method::POST, &["1", "export", ""], Some(token));
+        // A lost response can hide a successfully queued job. Check the list before sending another POST.
+        for attempt in 0..3 {
+            let mut failure = None;
+            let result = async {
+                let response = self.send_with_attempts(req.try_clone().context("export request not cloneable")?, Prio::Background, &mut failure, 1).await?;
+                let status = response.status();
+                if !status.is_success() {
+                    failure = Some(RequestFailure::Http(status));
+                }
+                Ok::<Export, anyhow::Error>(response.error_for_status()?.json().await?)
+            }.await;
+            match result {
+                Ok(created) => return Ok(created.export_id),
+                Err(error) => {
+                    let retry = match failure {
+                        Some(RequestFailure::Http(status)) => status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+                        _ => true,
+                    };
+                    if attempt < 2 && retry {
+                        tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                    }
+                    if let Some(e) = self.exports(token).await?.into_iter().find(|e| {
+                        full(e) && (pending(e) || (e.status == "completed" && !list.iter().any(|old| old.export_id == e.export_id)))
+                    }) {
+                        return Ok(e.export_id);
+                    }
+                    if attempt == 2 || !retry {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        unreachable!("last attempt returns")
+    }
+
+    pub async fn export_status(&self, token: &str, id: i64) -> Result<Export> {
         let id = id.to_string();
-        let e = self.json(self.req(Method::GET, &["1", "export", &id], Some(token)), Prio::Background).await?;
-        Ok(serde_json::from_value::<Export>(e)?.status)
+        let req = self.req(Method::GET, &["1", "export", &id], Some(token));
+        let response = self.send(req, Prio::Background, &mut None).await?.error_for_status()?;
+        Ok(response.json().await?)
     }
 
     /// Streams the archive to a file without holding it in memory.
     pub async fn download_export(&self, token: &str, id: i64, file: &mut tokio::fs::File) -> Result<()> {
         let id = id.to_string();
         let req = self.req(Method::GET, &["1", "export", &id, "download"], Some(token)).timeout(Duration::from_secs(1800));
-        let mut resp = self.send(req, Prio::Background, &mut None).await?;
+        let mut resp = self.send_with_attempts(req, Prio::Background, &mut None, 1).await?.error_for_status()?;
         let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
         if !resp.status().is_success() || !kind.starts_with("application/zip") {
             bail!("export download failed: {} ({kind})", resp.status());
         }
+        const MAX_EXPORT_BYTES: u64 = 512 << 20;
+        anyhow::ensure!(resp.content_length().unwrap_or(0) <= MAX_EXPORT_BYTES, "export exceeds 512 MiB");
+        let mut bytes = 0;
         while let Some(chunk) = resp.chunk().await? {
+            bytes += chunk.len() as u64;
+            anyhow::ensure!(bytes <= MAX_EXPORT_BYTES, "export exceeds 512 MiB");
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
         Ok(())
     }
+}
+
+pub(crate) const MAX_LOOKUP_CHARS: i32 = 250;
+
+pub(crate) fn lookup_release<'a>(artist: &str, track: &str, release: Option<&'a str>) -> Option<Option<&'a str>> {
+    let base = artist.chars().count() + track.chars().count();
+    if artist.trim().is_empty() || track.trim().is_empty() || base > MAX_LOOKUP_CHARS as usize {
+        return None;
+    }
+    Some(release.filter(|r| !r.trim().is_empty() && base + r.chars().count() <= MAX_LOOKUP_CHARS as usize))
 }
 
 pub(crate) fn decode_cover(kind: &str, bytes: &[u8]) -> Result<resvg::tiny_skia::Pixmap> {
@@ -1075,8 +1201,8 @@ pub(crate) mod tests {
         const PENDING: &str = r#"[{"export_id": 3, "status": "in_progress", "start_time": null, "end_time": null}]"#;
         let (addr, server) = fake_lb(&[(200, 10, COMPLETED), (200, 10, CREATED), (200, 10, PENDING)]).await;
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
-        assert_eq!(lb.export("t").await.unwrap(), 2);
-        assert_eq!(lb.export("t").await.unwrap(), 3);
+        assert_eq!(lb.export("t", None).await.unwrap(), 2);
+        assert_eq!(lb.export("t", None).await.unwrap(), 3);
         let paths: Vec<String> = server.await.unwrap().into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, ["/1/export/list", "/1/export/", "/1/export/list"]);
     }
@@ -1089,6 +1215,33 @@ pub(crate) mod tests {
         let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
         assert_eq!(lb.listen_count("x", super::Prio::Command).await.unwrap(), 5);
         assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn paced_lb_requests_share_one_slot_across_priorities() {
+        use std::time::{Duration, Instant};
+        const ANSWER: &str = r#"{"payload":{"count":5}}"#;
+        let (addr, server) = fake_lb(&[(200, 20, ANSWER), (200, 19, ANSWER)]).await;
+        let mut lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        lb.request_interval = Duration::from_millis(100);
+        let start = Instant::now();
+        let (first, second) = tokio::join!(
+            lb.listen_count("background", super::Prio::Background),
+            lb.listen_count("command", super::Prio::Command),
+        );
+        assert_eq!((first.unwrap(), second.unwrap()), (5, 5));
+        assert!(start.elapsed() >= lb.request_interval);
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn export_rechecks_the_list_after_an_uncertain_creation() {
+        const COMPLETE: &str = r#"[{"export_id":3,"status":"completed","start_time":null,"end_time":null}]"#;
+        let (addr, server) = fake_lb(&[(200, 20, "[]"), (503, 19, "{}"), (200, 18, COMPLETE)]).await;
+        let lb = super::Lb::with_base(&format!("http://{addr}"), String::new());
+        assert_eq!(lb.export("t", None).await.unwrap(), 3);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["/1/export/list", "/1/export/", "/1/export/list"]);
     }
 
     /// An HTML page with an error status (e.g. 404) must fail on the first try, not be retried like the bot check.
@@ -1269,10 +1422,10 @@ pub(crate) mod tests {
             "mbid_mapping": {"artists": [{"artist_credit_name": "Portishead", "artist_mbid": a}], "recording_name": "Roads", "recording_mbid": r},
             "additional_info": {"duration_ms": 305_000}}));
         assert_eq!((m.artist_mbid.as_deref(), m.recording_mbid.as_deref(), m.length_ms), (Some(a.to_lowercase().as_str()), Some(r), Some(305_000)));
-        // Ids only come with names from the same mapping; a broken id or length is dropped, not stored.
+        // A recording MBID is usable even when its mapped title is missing.
         let m = meta(serde_json::json!({"artist_name": "X", "track_name": "Y", "mbid_mapping": {"recording_mbid": r, "artists": [{"artist_mbid": a}]},
             "additional_info": {"duration": 200}}));
-        assert_eq!((m.artist_mbid, m.recording_mbid, m.length_ms), (None, None, Some(200_000)));
+        assert_eq!((m.artist_mbid, m.recording_mbid, m.length_ms), (None, Some(r.to_owned()), Some(200_000)));
         let m = meta(serde_json::json!({"artist_name": "X", "track_name": "Y", "mbid_mapping": {"recording_name": "Y", "recording_mbid": "'; DROP"},
             "additional_info": {"duration_ms": -5}}));
         assert_eq!((m.recording_mbid, m.length_ms), (None, None));

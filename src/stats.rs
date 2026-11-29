@@ -289,7 +289,7 @@ pub fn underrated(rank: usize, yours: i64, everyone: i64) -> f64 {
 /// The play-weighted average track length of `entries` from the known lengths (ms), and the share of plays that
 /// had one. `None` when no length is known.
 pub fn average_length(entries: &[Entry], length: impl Fn(i32) -> Option<i64>) -> Option<(f64, f64)> {
-    let known: Vec<i64> = entries.iter().filter_map(|e| length(e.track)).collect();
+    let known: Vec<i64> = entries.iter().filter_map(|e| length(e.recording_key())).collect();
     (!known.is_empty()).then(|| (known.iter().sum::<i64>() as f64 / known.len() as f64, known.len() as f64 / entries.len() as f64))
 }
 
@@ -359,12 +359,12 @@ mod tests {
     use super::*;
 
     fn e(ts: i64, track: i32) -> Entry {
-        Entry { ts, track, album: 0 }
+        Entry { ts, track, ..Entry::default() }
     }
 
     #[test]
     fn top_pairs_pick_the_most_played_then_lowest_ids() {
-        let p = |track, album| Entry { ts: 0, track, album };
+        let p = |track, album| Entry { track, album, ..Entry::default() };
         // Album 7: track 2 twice beats track 1 once; album 8: a tie goes to the lower track id.
         let h = [p(1, 7), p(2, 7), p(2, 7), p(5, 8), p(4, 8)];
         let pairs = top_pairs(&h, |x| Some(x.album));

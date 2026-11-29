@@ -49,7 +49,7 @@ async fn main() -> Result<()> {
         Err(e) => tracing::warn!(error = ?e, "couldn't check LB_TOKEN, ListenBrainz may be down"),
     }
     let ingest = ingest::Ingest::new(db.clone(), lb);
-    // Indexes cut off by a restart start over from the beginning.
+    // Resume any pending history imports using their saved export IDs.
     for id in db.unindexed_users().await? {
         ingest.spawn_index(id);
     }

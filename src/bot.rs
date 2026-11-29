@@ -67,7 +67,13 @@ pub struct Bot {
 /// (artist, album or track name, (playing track name, its mapping))
 pub(crate) type Subject = (String, Option<String>, (Option<String>, Value));
 
-pub type PopularityCache = HashMap<(&'static str, String), (std::time::Instant, Option<(i64, i64)>)>;
+pub type PopularityCache = HashMap<(&'static str, String), (std::time::Instant, CachedPopularity)>;
+
+#[derive(Clone, Copy)]
+pub struct CachedPopularity {
+    pub counts: Option<(i64, i64)>,
+    pub checked_below_minimum: bool,
+}
 
 const COMMAND_MEMBERSHIP_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -247,7 +253,7 @@ pub struct Art {
     pub url: Option<String>,
 }
 /// For each in-memory cache: card images and tags, popularity.
-const ART_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+pub(crate) const ART_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 const ART_CACHE_MAX: usize = 10_000;
 
 #[derive(Debug, PartialEq)]
@@ -1030,7 +1036,7 @@ impl Bot {
                     "Your history is downloaded: **{n}** listens. Your ListenBrainz token has been deleted from the bot; from now on it only reads your public listens."
                 ),
                 Ok(None) => return,
-                Err(_) => "Downloading your history failed. Run `/login` again to retry.".to_owned(),
+                Err(_) => "Your history import could not be verified or completed. Use `,update` to retry. Your encrypted token is still stored for the retry. Use `/remove` to delete your account data.".to_owned(),
             };
             let sent = if started.elapsed() < std::time::Duration::from_secs(14 * 60) {
                 let client = http.interaction(app_id);
@@ -1138,10 +1144,16 @@ impl Bot {
                     return Ok(reply("Restarted the download of your history."));
                 }
                 Ok(match self.ingest.sync(&user).await? {
-                    (n, true) => reply(format!(
-                        "Updated: {n} new listens. Your older history on ListenBrainz changed (an import or a deletion), so some counts are out of date. Run `/login` again to download it fresh."
+                    (n, crate::ingest::SyncStatus::DifferentCount) => reply(format!(
+                        "Updated: {n} new listens. The total on ListenBrainz differs from the stored total. A backdated import, deletion or incomplete sync may explain the difference. Run `/login` again to download it fresh."
                     )),
-                    (n, false) => reply(format!("Updated: {n} new listens.")),
+                    (n, crate::ingest::SyncStatus::NeedsExport) => reply(format!(
+                        "Updated: {n} new listens. A single second filled a ListenBrainz page. Run `/login` to import the missing history."
+                    )),
+                    (n, crate::ingest::SyncStatus::Current) => reply(format!("Updated: {n} new listens. Total matches ListenBrainz.")),
+                    (n, crate::ingest::SyncStatus::Unverified) => reply(format!(
+                        "Updated: {n} new listens. The total could not be verified. Run the update again to check."
+                    )),
                 })
             }
             Cmd::Np => {
@@ -1684,7 +1696,8 @@ mod tests {
             let n = first.read(&mut request).await?;
             assert!(request[..n].starts_with(b"POST /1/metadata/lookup/ "));
             let extra = tokio::time::timeout(Duration::from_millis(250), listener.accept()).await.is_ok();
-            first.write_all(b"HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 20\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await?;
+            let body = serde_json::json!((0..50).map(|index| serde_json::json!({"index": index})).collect::<Vec<_>>()).to_string();
+            first.write_all(format!("HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 20\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
             anyhow::Ok(extra)
         });
         let bot = crate::meta::tests::bot(db.clone(), lb);
@@ -1693,6 +1706,142 @@ mod tests {
         db.delete_user(id).await?;
         assert_eq!(out?.files.len(), 1);
         assert!(!tokio::time::timeout(Duration::from_secs(1), server).await???, "an extra batch was sent before the first returned");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_weekly_chart_waits_for_the_current_refresh() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let ctx = Ctx { received: Instant::now(), discord_id: 397, guild: None, name: "Weekly chart".into() };
+        let id = db.upsert_user(ctx.discord_id, "weekly-chart", "token").await?;
+        db.finish_index(id, None).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let listens = serde_json::json!({"payload":{"listens":[{
+            "listened_at": crate::hist::now() - 60,
+            "track_metadata": {"artist_name":"Weekly Chart Test","track_name":"Fresh Track"}
+        }]}}).to_string();
+        let server = tokio::spawn(async move {
+            for (path, body) in [("GET /1/user/weekly-chart/listens?", listens.as_str()), ("POST /1/metadata/lookup/ ", r#"[{"index":0}]"#)] {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 4096];
+                let size = socket.read(&mut request).await?;
+                assert!(request[..size].starts_with(path.as_bytes()));
+                if path.starts_with("GET") {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                let response = format!("HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 20\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+        let bot = crate::meta::tests::bot(db.clone(), lb);
+        let (chart, _) = crate::chart::parse(Kind::Track, "2x2 weekly");
+        let out = tokio::time::timeout(Duration::from_secs(5), bot.chart(&ctx, &chart)).await;
+        db.delete_user(id).await?;
+        let out = out??;
+        assert_eq!(out.files.len(), 1);
+        assert!(out.embed.footer.unwrap().text.contains("showing 1 of 4"));
+        tokio::time::timeout(Duration::from_secs(1), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chart_labels_saved_history_when_refresh_is_pending() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::lb::{Listen, TrackMetadata};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let ctx = Ctx { received: Instant::now(), discord_id: 407, guild: None, name: "Saved chart".into() };
+        let id = db.upsert_user(ctx.discord_id, "saved-chart", "token").await?;
+        let entries = db.intern(&[Listen {
+            listened_at: 100.0,
+            recording_msid: None,
+            track_metadata: TrackMetadata { artist_name: "Saved".into(), track_name: "Track".into(), ..Default::default() },
+        }]).await?;
+        db.store(id, entries, true).await?;
+        db.finish_index(id, None).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let (unblock, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut refresh = None;
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 2048];
+                let n = socket.read(&mut request).await?;
+                if request[..n].starts_with(b"GET /1/user/saved-chart/listens?") {
+                    refresh = Some(socket);
+                } else {
+                    assert!(request[..n].starts_with(b"POST /1/metadata/lookup/ "));
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 20\r\nContent-Length: 13\r\nConnection: close\r\n\r\n[{\"index\":0}]").await?;
+                }
+            }
+            wait.await?;
+            let body = r#"{"payload":{"listens":[]}}"#;
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            refresh.unwrap().write_all(header.as_bytes()).await?;
+            anyhow::Ok(())
+        });
+        let bot = crate::meta::tests::bot(db.clone(), lb);
+        let (chart, _) = crate::chart::parse(Kind::Track, "1x1 alltime");
+        let out = tokio::time::timeout(Duration::from_secs(5), bot.chart(&ctx, &chart)).await??;
+        assert_eq!(out.files.len(), 1);
+        assert!(out.embed.footer.unwrap().text.contains("Using saved history"));
+        unblock.send(()).unwrap();
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_short_chart_renders_even_when_recording_metadata_times_out() -> Result<()> {
+        use anyhow::Context as _;
+        use crate::lb::{Listen, TrackMetadata};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let ctx = Ctx { received: Instant::now(), discord_id: 396, guild: None, name: "Short chart".into() };
+        let id = db.upsert_user(ctx.discord_id, "short-chart", "token").await?;
+        let listens: Vec<_> = (0..49).map(|i| Listen {
+            listened_at: 100.0 + f64::from(i),
+            recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: "Short Chart Test".into(), track_name: format!("Track {i}"),
+                recording_mbid: Some(format!("e97f805a-ab48-4c52-855e-{i:012x}")), ..Default::default()
+            },
+        }).collect();
+        db.store(id, db.intern(&listens).await?, true).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).await?;
+            assert!(request[..n].starts_with(b"GET /1/metadata/recording/"));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 20\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").await?;
+            let (mut fallback, _) = listener.accept().await?;
+            let n = fallback.read(&mut request).await?;
+            assert!(request[..n].starts_with(b"POST /1/metadata/lookup/ "));
+            fallback.write_all(b"HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 20\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await?;
+            anyhow::Ok(())
+        });
+        let bot = crate::meta::tests::bot(db.clone(), lb);
+        let (chart, _) = crate::chart::parse(Kind::Track, "10x10 alltime");
+        let out = tokio::time::timeout(Duration::from_secs(12), bot.chart(&ctx, &chart)).await.context("chart did not render")??;
+        tokio::time::timeout(Duration::from_secs(1), server).await.context("fallback lookup did not reach the mock server")???;
+        db.delete_user(id).await?;
+        let footer = out.embed.footer.unwrap().text;
+        assert!(footer.contains("showing 49 of 100"));
+        assert!(footer.contains("some chart data could not be loaded"));
+        let image = resvg::tiny_skia::Pixmap::decode_png(&out.files[0].file)?;
+        assert_eq!(image.width() / image.height(), 2);
         Ok(())
     }
 

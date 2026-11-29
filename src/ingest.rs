@@ -1,17 +1,18 @@
 //! Fetches history from ListenBrainz and writes it to the database.
-//! First index: the user's export ZIP (a few requests), paging as a fallback. After that: incremental with `min_ts`.
+//! Import the user's export ZIP, then fetch bounded incremental pages with `min_ts`.
 
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader},
-    path::PathBuf,
+    io::{BufRead, BufReader, Read, Seek},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
     sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::{io::AsyncSeekExt, sync::{Semaphore, mpsc}};
 
 use crate::{
     db::{Db, User},
@@ -22,6 +23,44 @@ use crate::{
 const REFRESH_TTL: Duration = Duration::from_secs(30);
 const COMMAND_FETCH_LIMIT: Duration = Duration::from_secs(5);
 const SCHEDULED_FETCH_LIMIT: Duration = Duration::from_secs(15);
+const MAX_INCREMENTAL_PAGES: usize = 10;
+const EXPORT_POLL_BUDGET: Duration = Duration::from_secs(2 * 3600);
+const EXPORT_DOWNLOAD_BUDGET: Duration = Duration::from_secs(30 * 60);
+const EXPORT_VERIFICATION_BUDGET: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SyncStatus {
+    Current,
+    DifferentCount,
+    NeedsExport,
+    Unverified,
+}
+
+#[derive(Debug)]
+enum PagingLimit {
+    SaturatedSecond(i64),
+    TooManyPages,
+}
+
+impl std::fmt::Display for PagingLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SaturatedSecond(ts) => write!(f, "ListenBrainz filled a page at second {ts}; run /login to reconcile from an export"),
+            Self::TooManyPages => write!(f, "incremental page limit reached; run ,update again to continue"),
+        }
+    }
+}
+
+impl std::error::Error for PagingLimit {}
+
+#[derive(Debug)]
+struct InvalidExport;
+
+impl std::fmt::Display for InvalidExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid ListenBrainz export archive")
+    }
+}
 
 #[derive(Debug)]
 enum Refresh {
@@ -76,68 +115,130 @@ impl Ingest {
 
     /// Hold the same claim from account changes through the import.
     pub(crate) async fn index_now(&self, user_id: i32, _guard: BusyGuard) -> Result<Option<i32>> {
-        let result = self.index(user_id).await;
+        let result = self.index(user_id, EXPORT_POLL_BUDGET, EXPORT_VERIFICATION_BUDGET).await;
         if let Err(e) = &result {
             tracing::error!(user_id, error = ?e, "index failed");
         }
         result
     }
 
-    async fn index(&self, user_id: i32) -> Result<Option<i32>> {
+    async fn index(&self, user_id: i32, export_budget: Duration, verification_budget: Duration) -> Result<Option<i32>> {
         self.recent.lock().unwrap().remove(&user_id);
         let user = self.db.user(user_id).await?;
         if user.indexed || user.lb_token.is_none() {
             return Ok(None);
         }
-        // Every full index starts from /login, which stores the token until this index finishes.
-        let token = self.db.token(&user)?.context("no token stored; the user has to /login again")?;
-        // Waiting for LB to build the export holds no slot; everything after it does.
-        let export = self.wait_export(&token).await;
-        let _permit = self.heavy.acquire().await?;
-        let entries = match async { self.export_entries(&token, export?).await }.await {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::warn!(user_id, error = ?e, "export failed, falling back to paging");
-                self.pages(&user.lb_name, 0, Prio::Background).await?
+        let token = self.db.token(&user)?.context("no token stored; run /login again")?;
+        let export_deadline = tokio::time::Instant::now() + export_budget;
+        let export_id = match user.export_id {
+            Some(id) => id,
+            None => {
+                self.db.begin_export_request(user_id).await?;
+                let id = tokio::time::timeout_at(export_deadline, self.lb.export(&token, user.export_requested_at))
+                    .await.context("export lookup or creation exceeded its deadline")??;
+                self.db.set_export_id(user_id, Some(id)).await?;
+                id
             }
         };
-        tracing::info!(user_id, listens = entries.len(), "indexed");
-        self.db.store(user_id, entries, true).await?;
-        // Only set the baseline when the total was stable around catch-up.
-        let mut stable_count = None;
-        for _ in 0..2 {
-            let user = self.db.user(user_id).await?;
-            let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-            let rest = self.pages(&user.lb_name, user.last_ts, Prio::Background).await?;
-            self.db.store(user_id, rest, false).await?;
-            let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
-            if before == after {
-                stable_count = Some(after);
-                break;
+        self.wait_export(
+            &token, export_id, user_id, user.export_id.is_none() && user.export_requested_at.is_none(),
+            export_deadline,
+        ).await?;
+        let _permit = self.heavy.acquire().await?;
+        let archive = tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(&token, export_id, user_id))
+            .await.context("export download exceeded its time budget")??;
+        let mut tx = self.db.begin_import(user_id).await?;
+        let (last_ts, total) = match self.import_archive(&mut tx, user_id, archive).await {
+            Ok(imported) => imported,
+            Err(error) if error.is::<InvalidExport>() => {
+                tx.rollback().await?;
+                self.db.set_export_id(user_id, None).await?;
+                return Err(error);
             }
-        }
-        self.db.finish_index(user_id, stable_count).await?;
-        Ok(Some(self.db.user(user_id).await?.listens))
+            Err(error) => return Err(error),
+        };
+        let verification = tokio::time::timeout(
+            verification_budget, self.verify_import(&mut tx, &user, last_ts, total),
+        ).await.context("export verification exceeded its time budget")?;
+        let (total, verified_boundary) = match verification {
+            Ok(Some(result)) => result,
+            Ok(None) => {
+                tx.rollback().await?;
+                self.db.set_export_id(user_id, None).await?;
+                anyhow::bail!("export and catch-up do not match the ListenBrainz count");
+            }
+            Err(error) if error.is::<PagingLimit>() => {
+                tx.rollback().await?;
+                self.db.set_export_id(user_id, None).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let total = i32::try_from(total)?;
+        Db::complete_import(&mut tx, user_id, verified_boundary).await?;
+        tx.commit().await?;
+        Ok(Some(total))
     }
 
-    /// `update` plus a comparison with LB's total count. After a backdated import or a deletion the counts
-    /// differ: `true` then means the stored history is out of date. Nothing is refetched automatically,
-    /// because a full download needs the user's token again (`/login`) and paging all of it is wasteful.
-    pub async fn sync(self: &Arc<Self>, user: &User) -> Result<(usize, bool)> {
-        let Some(_guard) = self.claim(user.discord_hash) else { return Ok((0, false)) };
+    async fn verify_import(
+        &self, tx: &mut crate::db::Tx<'_>, user: &User, mut last_ts: i64, mut total: usize,
+    ) -> Result<Option<(usize, bool)>> {
+        for _ in 0..2 {
+            let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+            let rest = self.pages(&user.lb_name, last_ts, Prio::Background).await;
+            let verified_boundary = match rest {
+                Ok(rest) => {
+                    last_ts = rest.iter().map(|e| e.ts).max().unwrap_or(last_ts).max(last_ts);
+                    total += Db::write_listens(tx, user.id, rest, true).await?;
+                    false
+                }
+                // An export can already contain more than one API page at its last second.
+                Err(ref e) if matches!(e.downcast_ref(), Some(PagingLimit::SaturatedSecond(ts)) if *ts == last_ts)
+                    && usize::try_from(before).ok() == Some(total) => true,
+                Err(e) => return Err(e),
+            };
+            let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
+            if before == after {
+                if usize::try_from(after).ok() != Some(total) {
+                    tracing::warn!(user_id = user.id, total, upstream_count = after, "export count mismatch");
+                    return Ok(None);
+                }
+                return Ok(Some((total, verified_boundary)));
+            }
+        }
+        anyhow::bail!("ListenBrainz listen count changed during import verification")
+    }
+
+    /// Refresh public listens and check the total as a signal for changes behind the cursor.
+    pub async fn sync(self: &Arc<Self>, user: &User) -> Result<(usize, SyncStatus)> {
+        let Some(_guard) = self.claim(user.discord_hash) else { return Ok((0, SyncStatus::Unverified)) };
         let mut added = 0;
         for _ in 0..2 {
-            let Some(fresh) = self.db.indexed_account(user).await? else { return Ok((added, false)) };
+            let Some(fresh) = self.db.indexed_account(user).await? else { return Ok((added, SyncStatus::Unverified)) };
             let before = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
-            added += self.append(&fresh, Prio::Command).await?;
+            let (entries, complete) = self.read_pages(
+                &fresh.lb_name, incremental_cursor(&fresh), fresh.export_boundary_verified, Prio::Command,
+                Some(tokio::time::Instant::now() + SCHEDULED_FETCH_LIMIT), &mut None,
+            ).await;
+            added += self.store_new(fresh.id, entries).await?;
+            match complete {
+                Ok(true) => {}
+                Ok(false) => return Ok((added, SyncStatus::Unverified)),
+                Err(e) => match e.downcast_ref::<PagingLimit>() {
+                    Some(PagingLimit::SaturatedSecond(_)) => return Ok((added, SyncStatus::NeedsExport)),
+                    Some(PagingLimit::TooManyPages) => return Ok((added, SyncStatus::Unverified)),
+                    None => return Err(e),
+                },
+            }
             let after = self.lb.listen_count(&fresh.lb_name, Prio::Command).await?;
             if before == after {
                 self.mark_recent(fresh.id);
                 let stored = self.db.user(user.id).await?;
-                return Ok((added, after - i64::from(stored.listens) != stored.count_offset()));
+                let status = if after == i64::from(stored.listens) { SyncStatus::Current } else { SyncStatus::DifferentCount };
+                return Ok((added, status));
             }
         }
-        Ok((added, false))
+        Ok((added, SyncStatus::Unverified))
     }
 
     async fn update(self: &Arc<Self>, user: &User, prio: Prio) -> Result<Refresh> {
@@ -159,7 +260,7 @@ impl Ingest {
     async fn refresh_until(&self, user: &User, prio: Prio, deadline: tokio::time::Instant) -> Result<Refresh> {
         let mut last_failure = None;
         let (entries, complete) = self.read_pages(
-            &user.lb_name, user.last_ts, prio, Some(deadline), &mut last_failure,
+            &user.lb_name, incremental_cursor(user), user.export_boundary_verified, prio, Some(deadline), &mut last_failure,
         ).await;
         let n = self.store_new(user.id, entries).await?;
         match complete {
@@ -183,27 +284,24 @@ impl Ingest {
         recent.insert(user_id, std::time::Instant::now());
     }
 
-    async fn append(&self, user: &User, prio: Prio) -> Result<usize> {
-        let entries = self.pages(&user.lb_name, user.last_ts, prio).await?;
-        self.store_new(user.id, entries).await
-    }
-
     async fn store_new(&self, user_id: i32, entries: Vec<Entry>) -> Result<usize> {
-        let n = entries.len();
-        if n > 0 {
-            self.db.store(user_id, entries, false).await?;
+        if entries.is_empty() {
+            return Ok(0);
         }
-        Ok(n)
+        self.db.append_listens(user_id, entries).await
     }
 
     /// Wait briefly for fresh counts and let an already-started refresh finish in the background.
-    pub async fn refresh_for_command(self: &Arc<Self>, user: &User) -> Result<()> {
+    pub async fn refresh_for_command(self: &Arc<Self>, user: &User) -> Result<Option<usize>> {
         let ingest = self.clone();
         let user = user.clone();
         let mut task = tokio::spawn(async move {
             let result = match ingest.update(&user, Prio::Command).await {
                 Ok(Refresh::Failed { error, .. }) | Err(error) => Err(error),
-                Ok(_) => Ok(()),
+                Ok(Refresh::Complete(added)) => Ok(Some(added)),
+                Ok(Refresh::Skipped) => Ok(ingest.recent.lock().unwrap().get(&user.id)
+                    .is_some_and(|at| at.elapsed() < REFRESH_TTL).then_some(0)),
+                Ok(Refresh::TimedOut { .. }) => Ok(None),
             };
             if let Err(error) = &result {
                 tracing::warn!(user_id = user.id, ?error, "command refresh failed");
@@ -212,27 +310,42 @@ impl Ingest {
         });
         match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
             Ok(result) => result?,
-            Err(_) => Ok(()),
+            Err(_) => Ok(None),
         }
     }
 
     async fn pages(&self, lb_name: &str, after: i64, prio: Prio) -> Result<Vec<Entry>> {
-        let (entries, complete) = self.read_pages(lb_name, after, prio, None, &mut None).await;
+        let (entries, complete) = self.read_pages(lb_name, after.saturating_sub(1), false, prio, None, &mut None).await;
         complete?;
         Ok(entries)
     }
 
     async fn read_pages(
-        &self, lb_name: &str, after: i64, prio: Prio, deadline: Option<tokio::time::Instant>,
+        &self, lb_name: &str, cursor: i64, verified: bool, prio: Prio, deadline: Option<tokio::time::Instant>,
         last_failure: &mut Option<RequestFailure>,
     ) -> (Vec<Entry>, Result<bool>) {
         let mut entries = Vec::new();
-        let mut safe_through = after;
+        let mut safe_through = cursor;
         let fetch = async {
-            let mut pager = Pager::new(after);
-            loop {
+            let mut pager = Pager::new(cursor);
+            for _ in 0..MAX_INCREMENTAL_PAGES {
                 let page = self.lb.listens_after(lb_name, pager.cursor, prio, last_failure).await?;
-                let (fresh, done) = pager.take(page);
+                let (fresh, done) = match pager.take(page) {
+                    // The API accepts whole-second bounds. Fractional rows from the verified
+                    // second can still fill the forward page. Use one bounded recent query
+                    // and accept it only if it reaches the already verified boundary.
+                    Err(e) if verified && pager.cursor == cursor
+                        && matches!(e.downcast_ref(), Some(PagingLimit::SaturatedSecond(_))) =>
+                    {
+                        let mut recent = self.lb.newest_listen_page(lb_name, prio, last_failure).await?;
+                        if recent.len() >= PAGE && recent.iter().all(|l| l.listened_at as i64 > cursor) {
+                            return Err(e);
+                        }
+                        recent.retain(|l| l.listened_at as i64 > cursor);
+                        (recent, true)
+                    }
+                    result => result?,
+                };
                 if !fresh.is_empty() {
                     entries.extend(self.db.intern(&fresh).await?);
                 }
@@ -243,6 +356,7 @@ impl Ingest {
                 // that last second until the following page finishes it.
                 safe_through = pager.cursor;
             }
+            Err(PagingLimit::TooManyPages.into())
         };
         let complete = if let Some(deadline) = deadline {
             match tokio::time::timeout_at(deadline, fetch).await {
@@ -258,41 +372,121 @@ impl Ingest {
         (entries, complete)
     }
 
-    /// Asks LB for an export and waits until it is ready; returns its id.
-    async fn wait_export(&self, token: &str) -> Result<i64> {
-        let id = self.lb.export(token).await?;
-        let mut delay = 30;
-        let mut waited = 0;
+    async fn wait_export(
+        &self, token: &str, id: i64, user_id: i32, new_job: bool, deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let mut delay = if new_job { 30 } else { 0 };
         loop {
-            match self.lb.export_status(token, id).await?.as_str() {
-                "completed" => break,
-                "failed" => anyhow::bail!("export {id} failed"),
-                _ if waited > 2 * 3600 => anyhow::bail!("export {id} still pending after 2h"),
-                _ => {}
+            let jitter = rand_jitter(id, delay);
+            tokio::time::sleep_until((tokio::time::Instant::now() + Duration::from_secs(delay + jitter)).min(deadline)).await;
+            anyhow::ensure!(tokio::time::Instant::now() < deadline, "export {id} still pending after 2h");
+            let status = tokio::time::timeout_at(deadline, self.lb.export_status(token, id))
+                .await.with_context(|| format!("export {id} status exceeded its deadline"))?;
+            let export = match status {
+                Ok(export) => export,
+                Err(error) => {
+                    if error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::NOT_FOUND) {
+                        self.db.set_export_id(user_id, None).await?;
+                    }
+                    return Err(error);
+                }
+            };
+            match export.status.as_str() {
+                "completed" => {
+                    let expired = export.available_until.as_deref().and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                        .is_some_and(|t| t <= jiff::Timestamp::now());
+                    if expired {
+                        self.db.set_export_id(user_id, None).await?;
+                        anyhow::bail!("export {id} has expired");
+                    }
+                    return Ok(());
+                }
+                "failed" => {
+                    self.db.set_export_id(user_id, None).await?;
+                    anyhow::bail!("export {id} failed");
+                }
+                "waiting" | "in_progress" => {}
+                status => anyhow::bail!("export {id}: unknown status {status}"),
             }
-            tokio::time::sleep(Duration::from_secs(delay)).await;
-            waited += delay;
-            delay = (delay * 2).min(120);
+            delay = (delay * 2).clamp(30, 120);
         }
-        Ok(id)
     }
 
-    async fn export_entries(&self, token: &str, id: i64) -> Result<Vec<Entry>> {
-        let (archive, mut file) = RemoveOnDrop::create().await?;
-        self.lb.download_export(token, id, &mut file).await?;
-        drop(file);
-        let path = archive.0.clone();
-
-        // Read the ZIP on a blocking thread and send batches of 5000; memory stays bounded.
-        let (tx, mut rx) = mpsc::channel::<Vec<Listen>>(2);
-        let reader = tokio::task::spawn_blocking(move || read_export(&path, tx));
-        let mut out = Vec::new();
-        while let Some(batch) = rx.recv().await {
-            out.extend(self.db.intern(&batch).await?);
+    async fn download_archive(&self, token: &str, id: i64, user_id: i32) -> Result<std::fs::File> {
+        let mut missing_once = false;
+        for attempt in 0..3 {
+            let mut file = tokio::fs::File::from_std(tokio::task::spawn_blocking(new_export_file).await??);
+            let error = match self.lb.download_export(token, id, &mut file).await {
+                Ok(()) => {
+                    file.rewind().await?;
+                    return Ok(file.into_std().await);
+                }
+                Err(error) => error,
+            };
+            let Some(http) = error.downcast_ref::<reqwest::Error>() else { return Err(error) };
+            let status = http.status();
+            if status == Some(reqwest::StatusCode::NOT_FOUND) {
+                match self.lb.export_status(token, id).await {
+                    Ok(export) if export.status == "completed" && !missing_once && attempt < 2 => missing_once = true,
+                    Ok(export) if matches!(export.status.as_str(), "waiting" | "in_progress") => return Err(error),
+                    Ok(_) => {
+                        self.db.set_export_id(user_id, None).await?;
+                        return Err(error).context("export archive unavailable; retry to request a new export");
+                    }
+                    Err(status_error) if status_error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
+                        == Some(reqwest::StatusCode::NOT_FOUND) => {
+                        self.db.set_export_id(user_id, None).await?;
+                        return Err(status_error).context("export no longer exists; retry to request a new export");
+                    }
+                    Err(status_error) => return Err(status_error),
+                }
+            } else if attempt == 2 || !(http.is_body() || http.is_timeout() || http.is_connect() || http.is_request()
+                || status.is_some_and(|s| s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS))
+            {
+                return Err(error);
+            }
+            tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
         }
-        reader.await??;
-        Ok(out)
+        unreachable!("last attempt returns")
     }
+
+    async fn import_archive(&self, tx: &mut crate::db::Tx<'_>, user_id: i32, archive: std::fs::File) -> Result<(i64, usize)> {
+        let (sender, mut receiver) = mpsc::channel::<Vec<Listen>>(2);
+        let reader = tokio::task::spawn_blocking(move || read_export(archive, sender));
+        let (mut last_ts, mut total) = (0, 0);
+        while let Some(batch) = receiver.recv().await {
+            let entries = self.db.intern(&batch).await?;
+            last_ts = entries.iter().map(|e| e.ts).max().unwrap_or(last_ts).max(last_ts);
+            total += Db::write_listens(tx, user_id, entries, false).await?;
+        }
+        if let Err(error) = reader.await? {
+            use std::io::{Error as IoError, ErrorKind};
+            use zip::result::ZipError;
+
+            let zip = error.downcast_ref::<ZipError>();
+            let io = match zip {
+                Some(ZipError::Io(error)) => Some(error),
+                _ => error.downcast_ref::<IoError>(),
+            };
+            if matches!(zip, Some(ZipError::InvalidArchive(_)))
+                || io.is_some_and(|e| matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof))
+                || error.is::<serde_json::Error>() || error.is::<std::num::ParseIntError>()
+            {
+                return Err(error.context(InvalidExport));
+            }
+            return Err(error);
+        }
+        Ok((last_ts, total))
+    }
+}
+
+fn incremental_cursor(user: &User) -> i64 {
+    if user.export_boundary_verified { user.last_ts } else { user.last_ts.saturating_sub(1) }
+}
+
+fn rand_jitter(id: i64, delay: u64) -> u64 {
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (u64::from(clock.subsec_nanos()) ^ id as u64) % (delay / 10 + 1)
 }
 
 /// Cursor for paging. Imports often have many listens in the same second, so the next page starts again
@@ -327,15 +521,18 @@ impl Pager {
     }
 
     /// Returns the page's new listens and whether there are no more pages.
-    fn take(&mut self, page: Vec<Listen>) -> (Vec<Listen>, bool) {
+    fn take(&mut self, page: Vec<Listen>) -> Result<(Vec<Listen>, bool)> {
         let full = page.len() >= PAGE;
         let Some(newest) = page.iter().map(|l| l.listened_at as i64).max() else {
-            return (page, true);
+            return Ok((page, true));
         };
         let mut overlaps = std::mem::take(&mut self.edge);
         let mut fresh = Vec::with_capacity(page.len());
         for listen in page {
             let ts = listen.listened_at as i64;
+            if ts <= self.cursor {
+                continue;
+            }
             let key = (ts == newest || ts == self.edge_ts).then(|| ListenKey::from(&listen));
             if ts == newest {
                 *self.edge.entry(key.as_ref().unwrap().clone()).or_default() += 1;
@@ -350,15 +547,11 @@ impl Pager {
             fresh.push(listen);
         }
         self.edge_ts = newest;
-        if fresh.is_empty() && full && self.cursor < newest {
-            // shortcut: paging cannot reach past a full page at a single timestamp.
-            tracing::warn!(timestamp = newest, "listen page filled by one timestamp; advancing past it");
-            self.cursor = newest;
-            return (fresh, false);
+        if full && newest.saturating_sub(1) <= self.cursor {
+            return Err(PagingLimit::SaturatedSecond(newest).into());
         }
         self.cursor = newest - 1;
-        let done = !full || fresh.is_empty();
-        (fresh, done)
+        Ok((fresh, !full))
     }
 }
 
@@ -416,6 +609,21 @@ async fn finish_refreshes(updates: impl futures_util::Stream<Item = (i32, Result
                 true
             }
             Ok(Refresh::Skipped) => false,
+            Ok(Refresh::Failed { added: n, error }) if error.is::<PagingLimit>() => {
+                added += n;
+                // The service answered normally. Only this account hit a paging boundary.
+                failures = 0;
+                tracing::debug!(user_id, added = n, %error, "account refresh is incomplete");
+                false
+            }
+            Ok(Refresh::Failed { added: n, error }) if error.downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status) == Some(reqwest::StatusCode::NOT_FOUND) =>
+            {
+                added += n;
+                failures = 0;
+                tracing::warn!(user_id, added = n, %error, "ListenBrainz account was not found");
+                false
+            }
             Ok(Refresh::Failed { added: n, error }) => {
                 added += n;
                 tracing::warn!(user_id, added = n, ?error, "refresh failed");
@@ -444,21 +652,40 @@ fn secs_until_refresh(now: u64) -> u64 {
     [6, 14, 30].iter().map(|h| today + h * 3600).find(|&t| t > now).expect("06:00 tomorrow is later") - now
 }
 
-fn read_export(path: &std::path::Path, tx: mpsc::Sender<Vec<Listen>>) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(file)?;
     let mut batch = Vec::with_capacity(5000);
+    let mut months = Vec::new();
     for i in 0..zip.len() {
         let file = zip.by_index(i)?;
-        let name = file.name()?.into_owned();
-        if !(name.starts_with("listens/") && name.ends_with(".jsonl")) {
-            continue;
+        let name = file.name()?;
+        if let Some((year, month)) = name.strip_prefix("listens/").and_then(|name| name.strip_suffix(".jsonl"))
+            .and_then(|name| name.split_once('/'))
+        {
+            months.push(((year.parse::<u32>()?, month.parse::<u32>()?), i));
         }
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
+    }
+    months.sort_unstable();
+    let mut total_bytes = 0;
+    for (_, i) in months {
+        let file = zip.by_index(i)?;
+        let name = file.name()?.into_owned();
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let bytes = (&mut reader).take(65_537).read_until(b'\n', &mut line)?;
+            if bytes == 0 {
+                break;
+            }
+            total_bytes += bytes as u64;
+            anyhow::ensure!(bytes <= 65_536 && total_bytes <= 8_u64 << 30, "export JSONL exceeds import limits");
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let listen: Listen = serde_json::from_str(&line).with_context(|| format!("bad listen in {name}"))?;
+            let listen: Listen = serde_json::from_slice(&line).with_context(|| format!("bad listen in {name}"))?;
+            anyhow::ensure!(listen.listened_at >= 1.0,
+                anyhow::anyhow!("missing or invalid listen timestamp in {name}").context(InvalidExport));
             batch.push(listen);
             if batch.len() == 5000 {
                 tx.blocking_send(std::mem::take(&mut batch)).context("receiver gone")?;
@@ -471,22 +698,20 @@ fn read_export(path: &std::path::Path, tx: mpsc::Sender<Vec<Listen>>) -> Result<
     Ok(())
 }
 
-struct RemoveOnDrop(PathBuf);
-impl RemoveOnDrop {
-    async fn create() -> Result<(Self, tokio::fs::File)> {
-        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-        let seq = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("lbbot-export-{}-{stamp}-{seq}.zip", std::process::id()));
-        let file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).await?;
-        Ok((Self(path), file))
-    }
+fn new_export_file() -> Result<std::fs::File> {
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let seq = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("lbbot-export-{}-{stamp}-{seq}.zip", std::process::id()));
+    open_unlinked_export(&path)
 }
 
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+fn open_unlinked_export(path: &Path) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)?;
+    // Remove the directory entry before writing any account data. The descriptor
+    // remains readable until it closes, including on abrupt process termination.
+    std::fs::remove_file(path)?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -509,7 +734,7 @@ mod tests {
         let mut out = Vec::new();
         for _ in 0..100 {
             let page: Vec<Listen> = all.iter().filter(|l| l.listened_at as i64 > pager.cursor).take(PAGE).cloned().collect();
-            let (fresh, done) = pager.take(page);
+            let (fresh, done) = pager.take(page).unwrap();
             out.extend(fresh);
             if done {
                 return out;
@@ -542,7 +767,7 @@ mod tests {
         let mut total = 0;
         loop {
             let page = lb.listens_after(&user, pager.cursor, crate::lb::Prio::Background, &mut None).await.unwrap();
-            let (fresh, done) = pager.take(page);
+            let (fresh, done) = pager.take(page).unwrap();
             total += fresh.len();
             ids.extend(fresh.into_iter().map(|l| (l.listened_at as i64, l.recording_msid)));
             if done {
@@ -560,15 +785,6 @@ mod tests {
         assert_eq!(super::secs_until_refresh(day + 6 * 3600), 8 * 3600);
         assert_eq!(super::secs_until_refresh(day + 14 * 3600 - 1), 1);
         assert_eq!(super::secs_until_refresh(day + 20 * 3600), 10 * 3600);
-    }
-
-    #[test]
-    fn pager_terminates_when_one_second_fills_a_page() {
-        let mut all: Vec<Listen> = (0..10).map(|i| listen(100 + i, i as usize)).collect();
-        all.extend((0..1200).map(|j| listen(500, 1000 + j)));
-        all.push(listen(900, 9999));
-        let got = drain(&all, 0);
-        assert!(got.iter().any(|l| l.listened_at as i64 == 900), "listens after the crowded second must still arrive");
     }
 
     #[tokio::test]
@@ -623,6 +839,16 @@ mod tests {
         let failed = (1..=5).map(|id| (id, Err(anyhow::anyhow!("fetch failed"))));
         let updates = futures_util::stream::iter(failed.chain([(6, Ok(Refresh::Complete(3)))]));
         assert_eq!(finish_refreshes(updates).await, (5, 0));
+    }
+
+    #[tokio::test]
+    async fn account_paging_limits_do_not_stop_the_scheduled_run() {
+        let backlog = (1..=6).map(|id| {
+            let limit = if id % 2 == 0 { super::PagingLimit::TooManyPages } else { super::PagingLimit::SaturatedSecond(100) };
+            (id, Ok(super::Refresh::Failed { added: 1_000, error: limit.into() }))
+        });
+        let updates = futures_util::stream::iter(backlog.chain([(7, Ok(super::Refresh::Complete(3)))]));
+        assert_eq!(super::finish_refreshes(updates).await, (7, 6_003));
     }
 
     #[tokio::test]
@@ -733,12 +959,12 @@ mod tests {
         let updates = futures_util::stream::iter(
             failures.chain([(id, result), (6, Ok(super::Refresh::Complete(10)))]),
         );
-        assert_eq!(super::finish_refreshes(updates).await, (5, 999));
+        assert_eq!(super::finish_refreshes(updates).await, (6, 1009));
         let user = db.user(id).await?;
         assert_eq!((user.last_ts, user.listens), (1098, 999));
         assert!(matches!(ingest.update(&user, super::Prio::Background).await?, super::Refresh::Complete(1)));
         let requests = server.await?;
-        assert!(requests[2].1.contains("min_ts=1098"));
+        assert!(requests[2].1.contains("min_ts=1097"));
         assert_eq!(db.user(id).await?.listens, 1000);
         db.delete_user(id).await?;
         Ok(())
@@ -776,7 +1002,7 @@ mod tests {
             assert_eq!(second.read(&mut request).await?, 0);
             let (mut third, _) = listener.accept().await?;
             let n = third.read(&mut request).await?;
-            assert!(std::str::from_utf8(&request[..n])?.contains("min_ts=1098"));
+            assert!(std::str::from_utf8(&request[..n])?.contains("min_ts=1097"));
             third.write_all(response(vec![1099, 1099, 1100]).as_bytes()).await?;
             anyhow::Ok(())
         });
@@ -859,71 +1085,270 @@ mod tests {
         let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         assert!(matches!(ingest.update(&user, crate::lb::Prio::Command).await?, super::Refresh::Complete(0)));
         assert!(matches!(ingest.update(&user, crate::lb::Prio::Command).await?, super::Refresh::Skipped));
-        assert_eq!(ingest.sync(&user).await?, (0, false));
+        assert_eq!(ingest.sync(&user).await?, (0, super::SyncStatus::Current));
         assert_eq!(server.await?.len(), 4);
         db.delete_user(id).await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn index_leaves_no_offset_when_a_new_listen_arrives_during_catch_up() -> anyhow::Result<()> {
+    async fn index_does_not_page_when_export_fails() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
-        const ONE: &str = r#"{"payload":{"count":1}}"#;
-        const TWO: &str = r#"{"payload":{"count":2}}"#;
-        const FIRST: &str = r#"{"payload":{"listens":[{"listened_at":100,"track_metadata":{"artist_name":"Catch-up","track_name":"First"}}]}}"#;
-        const NEXT: &str = r#"{"payload":{"listens":[{"listened_at":200,"track_metadata":{"artist_name":"Catch-up","track_name":"Next"}}]}}"#;
-        const EMPTY: &str = r#"{"payload":{"listens":[]}}"#;
-        let (addr, server) = crate::lb::tests::fake_lb(&[
-            (404, 20, "{}"), (200, 19, FIRST),
-            (200, 18, ONE), (200, 17, NEXT), (200, 16, TWO),
-            (200, 15, TWO), (200, 14, EMPTY), (200, 13, TWO),
-        ]).await;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(404, 20, "{}")]).await;
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        let id = db.upsert_user(102, "catchup", "token").await?;
-        let hash = db.user(id).await?.discord_hash;
+        let id = db.upsert_user(102, "export-failure", "token").await?;
         let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
-        let guard = ingest.claim(hash).unwrap();
-        assert!(ingest.claim(hash).is_none());
-        assert_eq!(ingest.index_now(id, guard).await?, Some(2));
+        let guard = ingest.claim(db.user(id).await?.discord_hash).unwrap();
+        assert!(ingest.index_now(id, guard).await.is_err());
         let user = db.user(id).await?;
-        assert_eq!(user.count_offset(), 0);
-        assert!(user.indexed && user.lb_token.is_none());
-        assert!(ingest.claim(hash).is_some());
-        assert_eq!(server.await?.len(), 8);
+        assert!(!user.indexed && user.lb_token.is_some());
+        assert_eq!(server.await?.len(), 1);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_lookup_timeout_keeps_the_request_timestamp() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(410, "export-lookup-deadline", "token").await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 2048];
+            let n = socket.read(&mut request).await?;
+            assert!(request[..n].starts_with(b"GET /1/export/list "));
+            assert_eq!(socket.read(&mut request).await?, 0);
+            anyhow::Ok(())
+        });
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), ingest.index(
+            id, std::time::Duration::from_millis(500), super::EXPORT_VERIFICATION_BUDGET,
+        )).await?;
+        assert!(result.unwrap_err().to_string().contains("lookup or creation exceeded its deadline"));
+        let user = db.user(id).await?;
+        assert!(user.export_requested_at.is_some() && user.export_id.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server).await???;
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_status_wait_respects_the_deadline_and_keeps_the_saved_job() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(409, "poll-deadline", "token").await?;
+        db.set_export_id(id, Some(42)).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 2048];
+            let n = socket.read(&mut request).await?;
+            assert!(request[..n].starts_with(b"GET /1/export/42 "));
+            assert_eq!(socket.read(&mut request).await?, 0);
+            anyhow::Ok(())
+        });
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3), ingest.wait_export("token", 42, id, false, deadline),
+        ).await?;
+        assert!(result.unwrap_err().to_string().contains("status exceeded its deadline"));
+        assert_eq!(db.user(id).await?.export_id, Some(42));
+        tokio::time::timeout(std::time::Duration::from_secs(2), server).await???;
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_export_is_forgotten_without_losing_the_token() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(410, "corrupt-export", "token").await?;
+        db.set_export_id(id, Some(42)).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+        let server = tokio::spawn(async move {
+            for (path, mime, body) in [
+                ("/1/export/42", "application/json", r#"{"export_id":42,"status":"completed"}"#),
+                ("/1/export/42/download", "application/zip", "broken ZIP"),
+            ] {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 2048];
+                let n = socket.read(&mut request).await?;
+                assert!(request[..n].starts_with(format!("GET {path} ").as_bytes()));
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+        let ingest = super::Ingest::new(db.clone(), lb);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5),
+            ingest.index(id, super::EXPORT_POLL_BUDGET, super::EXPORT_VERIFICATION_BUDGET)).await?;
+        assert!(result.is_err());
+        let user = db.user(id).await?;
+        assert_eq!(user.export_id, None);
+        assert!(!user.indexed && user.lb_token.is_some());
+        assert_eq!(user.listens, 0);
+        server.await??;
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verification_timeout_rolls_back_then_the_same_export_resumes() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let database = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = database.upsert_user(401, "resumed-export", "token").await?;
+        database.set_export_id(id, Some(42)).await?;
+        let first = r#"{"listened_at":100.1,"recording_msid":"first","track_metadata":{"artist_name":"Resumed","track_name":"First"}}"#;
+        let next = r#"{"listened_at":100.9,"recording_msid":"next","track_metadata":{"artist_name":"Resumed","track_name":"Next"}}"#;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("listens/2024/1.jsonl", zip::write::SimpleFileOptions::default())?;
+        writeln!(zip, "{first}")?;
+        let archive = zip.finish()?.into_inner();
+        for stalled in [true, false] {
+            let archive = archive.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
+            let server = tokio::spawn(async move {
+                let count = br#"{"payload":{"count":2}}"#.to_vec();
+                let replies = [
+                    ("/1/export/42", "application/json", br#"{"export_id":42,"status":"completed"}"#.to_vec()),
+                    ("/1/export/42/download", "application/zip", archive),
+                    ("/1/user/resumed-export/listen-count", "application/json", count.clone()),
+                    ("/1/user/resumed-export/listens?count=1000&min_ts=99", "application/json",
+                        format!(r#"{{"payload":{{"listens":[{next},{first}]}}}}"#).into_bytes()),
+                    ("/1/user/resumed-export/listen-count", "application/json", count),
+                ];
+                for (path, mime, body) in replies {
+                    let (mut socket, _) = listener.accept().await?;
+                    let mut req = [0; 2048];
+                    let n = socket.read(&mut req).await?;
+                    assert!(req[..n].starts_with(format!("GET {path} ").as_bytes()), "unexpected request");
+                    if stalled && path.ends_with("/listen-count") {
+                        assert_eq!(socket.read(&mut req).await?, 0);
+                        return anyhow::Ok(());
+                    }
+                    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nX-RateLimit-Remaining: 20\r\nConnection: close\r\n\r\n", body.len());
+                    socket.write_all(header.as_bytes()).await?;
+                    socket.write_all(&body).await?;
+                }
+                anyhow::Ok(())
+            });
+            let ingest = super::Ingest::new(database.clone(), lb);
+            let guard = ingest.claim(database.user(id).await?.discord_hash).unwrap();
+            if stalled {
+                let result = ingest.index(id, super::EXPORT_POLL_BUDGET, std::time::Duration::from_millis(500)).await;
+                assert!(result.unwrap_err().to_string().contains("verification exceeded"));
+                let user = database.user(id).await?;
+                assert!(!user.indexed && user.lb_token.is_some() && user.export_id == Some(42));
+                assert_eq!(user.listens, 0);
+            } else {
+                assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), ingest.index_now(id, guard)).await??, Some(2));
+                let user = database.user(id).await?;
+                assert!(user.indexed && user.lb_token.is_none() && user.export_id.is_none());
+                assert_eq!(user.listens, 2);
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(2), server).await???;
+        }
+        database.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_export_boundary_does_not_block_newer_listens() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(403, "verified-edge", "token").await?;
+        let saved = vec![listen(100, 1); PAGE];
+        let entries = db.intern(&saved).await?;
+        let mut tx = db.begin_import(id).await?;
+        crate::db::Db::write_listens(&mut tx, id, entries, false).await?;
+        crate::db::Db::complete_import(&mut tx, id, true).await?;
+        tx.commit().await?;
+
+        // Fractional listens from the verified second can still fill min_ts=100.
+        let old = serde_json::json!({"listened_at":100.1,"recording_msid":"m1",
+            "track_metadata":{"artist_name":"A","track_name":"T"}});
+        let new = serde_json::json!({"listened_at":101,"recording_msid":"m2",
+            "track_metadata":{"artist_name":"A","track_name":"T"}});
+        let mut blocked = vec![old.clone(); PAGE - 1];
+        blocked.insert(0, new.clone());
+        let full = serde_json::json!({"payload":{"listens":blocked}}).to_string().leak();
+        let recent = serde_json::json!({"payload":{"listens":[new,old]}}).to_string().leak();
+        let responses = Box::leak(Box::new([(200, 20, &*full), (200, 19, &*recent)]));
+        let (addr, server) = crate::lb::tests::fake_lb(responses).await;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
+        assert!(matches!(ingest.update(&db.user(id).await?, super::Prio::Command).await?, super::Refresh::Complete(1)));
+        let user = db.user(id).await?;
+        assert_eq!((user.last_ts, user.listens, user.export_boundary_verified), (101, PAGE as i32 + 1, false));
+        let requests = server.await?;
+        assert!(requests[0].1.ends_with("min_ts=100"));
+        assert!(requests[1].1.ends_with("?count=1000"));
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_completed_job_with_a_missing_archive_is_retried_then_forgotten() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(404, "missing-archive", "token").await?;
+        db.set_export_id(id, Some(42)).await?;
+        const COMPLETED: &str = r#"{"export_id":42,"status":"completed"}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[
+            (404, 20, "{}"), (200, 19, COMPLETED), (404, 18, "{}"), (200, 17, COMPLETED),
+        ]).await;
+        let ingest = super::Ingest::new(db.clone(), super::Lb::with_base(&format!("http://{addr}"), String::new()));
+        assert!(ingest.download_archive("token", 42, id).await.is_err());
+        assert!(db.user(id).await?.export_id.is_none());
+        assert_eq!(server.await?.len(), 4);
         db.delete_user(id).await?;
         Ok(())
     }
 
     #[test]
-    fn pager_advances_past_repeated_rows_without_ids() {
-        let mut repeated = listen(500, 1);
-        repeated.recording_msid = None;
-        let mut all = vec![repeated; PAGE + 2];
-        all.push(listen(900, 2));
-        let got = drain(&all, 0);
-        assert_eq!(got.len(), PAGE + 1);
-        assert_eq!(got.last().unwrap().listened_at as i64, 900);
+    fn pager_reports_a_saturated_second() {
+        let mut pager = super::Pager::new(499);
+        assert!(pager.take(vec![listen(500, 1); PAGE]).is_err());
     }
 
-    #[tokio::test]
-    async fn simultaneous_downloads_have_separate_files_and_cleanup() -> anyhow::Result<()> {
-        let (first, second) = tokio::join!(super::RemoveOnDrop::create(), super::RemoveOnDrop::create());
-        let (first, _) = first?;
-        let (second, _) = second?;
-        assert_ne!(first.0, second.0);
-        let path = first.0.clone();
-        drop(first);
+    #[test]
+    fn export_files_are_unlinked_before_their_open_descriptors_receive_data() -> anyhow::Result<()> {
+        use std::io::{Read, Seek};
+
+        let path = std::env::temp_dir().join(format!("lbbot-anonymous-test-{}.zip", std::process::id()));
+        let mut first = super::open_unlinked_export(&path)?;
         assert!(!path.exists());
-        assert!(second.0.exists());
+        let mut second = super::open_unlinked_export(&path)?;
+        first.write_all(b"first")?;
+        second.write_all(b"second")?;
+        assert!(!path.exists());
+        first.rewind()?;
+        second.rewind()?;
+        let mut first_data = String::new();
+        let mut second_data = String::new();
+        first.read_to_string(&mut first_data)?;
+        second.read_to_string(&mut second_data)?;
+        assert_eq!((first_data.as_str(), second_data.as_str()), ("first", "second"));
         Ok(())
     }
 
     #[test]
     fn read_export_reads_all_listen_files() {
-        let dir = std::env::temp_dir().join(format!("bb-export-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("e.zip");
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let line = |ts: u32| format!(r#"{{"listened_at":{ts}.0,"track_metadata":{{"artist_name":"A","track_name":"T{ts}"}}}}"#);
         for (name, body) in [
             ("user.json", "{}".to_owned()),
@@ -934,15 +1359,14 @@ mod tests {
             zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
             zip.write_all(body.as_bytes()).unwrap();
         }
-        zip.finish().unwrap();
+        let archive = zip.finish().unwrap().into_inner();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        super::read_export(&path, tx).unwrap();
+        super::read_export(std::io::Cursor::new(archive), tx).unwrap();
         let mut ts = Vec::new();
         while let Ok(batch) = rx.try_recv() {
             ts.extend(batch.into_iter().map(|l| l.listened_at as i64));
         }
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(ts, [1, 2, 3]);
     }
 }

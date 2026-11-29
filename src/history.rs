@@ -1,39 +1,73 @@
 //! Compressed listening history. A chunk is listens in time order, each stored as
-//! varint(ts delta) + varint(track_id) + varint(album_id), then zstd over the whole chunk.
+//! timestamp delta, track ID and album ID as varints. Extended chunks also encode exact recording
+//! and artist IDs and a source fingerprint. Both formats compress the records using zstd.
 
 use anyhow::{Context, Result, bail};
 
 pub const CHUNK: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Entry {
     pub ts: i64,
     pub track: i32,
     /// 0 = no album
     pub album: i32,
+    /// Exact recording and artist identities, when provided by ListenBrainz.
+    pub recording: i32,
+    pub artist: i32,
+    /// Stable recording MSID fingerprint for boundary reconciliation. 0 means unavailable.
+    pub source: u64,
+}
+
+impl Entry {
+    pub fn recording_key(&self) -> i32 {
+        if self.recording == 0 { self.track } else { self.recording }
+    }
 }
 
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
+    let extended = entries.iter().any(|e| e.recording != 0 || e.artist != 0 || e.source != 0);
     let mut raw = Vec::with_capacity(entries.len() * 6);
     let mut prev = 0i64;
     for e in entries {
         put(&mut raw, (e.ts - prev) as u64);
         put(&mut raw, e.track as u64);
         put(&mut raw, e.album as u64);
+        if extended {
+            put(&mut raw, e.recording as u64);
+            put(&mut raw, e.artist as u64);
+            put(&mut raw, e.source);
+        }
         prev = e.ts;
     }
-    zstd::bulk::compress(&raw, 9).expect("zstd compress into Vec cannot fail")
+    let compressed = zstd::bulk::compress(&raw, 9).expect("zstd compress into Vec cannot fail");
+    if extended {
+        let mut versioned = Vec::with_capacity(compressed.len() + 1);
+        // Legacy chunks start with zstd's frame magic, not this format byte.
+        versioned.push(1);
+        versioned.extend(compressed);
+        versioned
+    } else {
+        compressed
+    }
 }
 
 pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
-    let raw = zstd::stream::decode_all(data).context("history chunk is not valid zstd")?;
+    let extended = data.first() == Some(&1);
+    let raw = zstd::stream::decode_all(&data[usize::from(extended)..]).context("history chunk is not valid zstd")?;
     let mut out = Vec::with_capacity(raw.len() / 6);
     let (mut pos, mut prev) = (0usize, 0i64);
     while pos < raw.len() {
         prev += get(&raw, &mut pos)? as i64;
         let track = get(&raw, &mut pos)? as i32;
         let album = get(&raw, &mut pos)? as i32;
-        out.push(Entry { ts: prev, track, album });
+        let mut entry = Entry { ts: prev, track, album, ..Entry::default() };
+        if extended {
+            entry.recording = get(&raw, &mut pos)? as i32;
+            entry.artist = get(&raw, &mut pos)? as i32;
+            entry.source = get(&raw, &mut pos)?;
+        }
+        out.push(entry);
     }
     Ok(out)
 }
@@ -66,7 +100,7 @@ mod tests {
     #[test]
     fn roundtrip_and_size() {
         let entries: Vec<Entry> = (0..CHUNK as i64)
-            .map(|i| Entry { ts: 1_700_000_000 + i * 200, track: (i % 300) as i32 + 50_000, album: (i % 40) as i32 })
+            .map(|i| Entry { ts: 1_700_000_000 + i * 200, track: (i % 300) as i32 + 50_000, album: (i % 40) as i32, ..Entry::default() })
             .collect();
         let data = encode(&entries);
         assert_eq!(decode(&data).unwrap(), entries);

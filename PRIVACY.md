@@ -10,7 +10,7 @@ When you run `/login`:
 
 - A keyed hash of your Discord user ID, never the ID itself. The hash is made with the bot's secret key, so without that key nobody can tell which Discord account a row belongs to.
 - Your ListenBrainz username.
-- Your ListenBrainz user token, encrypted (see [SECURITY.md](SECURITY.md)), only until your history has been downloaded. The bot needs it to request your export, and deletes it as soon as that download is done. It then tells you, as a reply to your `/login` or, after 15 minutes, in a direct message. Your Discord ID is only kept in memory for that message.
+- Your ListenBrainz user token, encrypted (see [SECURITY.md](SECURITY.md)), and the pending export ID. The bot deletes them once it verifies the import. After a failed import it keeps the encrypted token for a retry with `,update`. You can delete it by removing your account. It then tells you, as a reply to your `/login` or, after 15 minutes, in a direct message. Your Discord ID is only kept in memory for that message.
 
 After login, the bot downloads your ListenBrainz history and keeps:
 
@@ -45,7 +45,7 @@ Every hour the bot changes its avatar to an album cover from a random user's rec
 
 ## What the bot sends to other services
 
-- ListenBrainz: your username, to read your listens and stats, and your token, only to request your export after `/login`. Track metadata lookups use the bot operator's own token and the names or MusicBrainz ids of tracks and artists, not yours. Popularity requests send MusicBrainz ids only.
+- ListenBrainz: your username, to read your listens and stats, and your token, to validate your account and request, check and download your export. Track metadata lookups use the bot operator's own token and the names or MusicBrainz ids of tracks and artists, not yours. Popularity requests send MusicBrainz ids only.
 - MusicBrainz, the Cover Art Archive, Apple Music (including the iTunes search) and Tidal: artist, album and track names, to find covers, artist photos and tags. These requests contain no information about you.
 - Discord: the bot's replies and its avatar.
 
@@ -57,7 +57,7 @@ The bot writes logs to standard output, and the person running it decides how lo
 
 Your data stays until you delete it. Nothing expires on its own, including for users who stopped using the bot. When the bot is removed from a server, it deletes that server's member list and prefix.
 
-Downloaded export files are readable only by the bot's own system account and are deleted as soon as they are read. Cover images, photos and tags are cached in memory for up to 24 hours and are gone when the bot restarts. The suggestions shown while you type a slash command (your top artists, albums and tracks with play counts) are kept in memory for up to 20 minutes, and dropped at once when you run `/remove` or `/login` again.
+Export downloads use an unlinked temporary file. The operating system reclaims it when the bot closes it or exits. Cover images, photos and tags are cached in memory for up to 24 hours and are gone when the bot restarts. The suggestions shown while you type a slash command (your top artists, albums and tracks with play counts) are kept in memory for up to 20 minutes, and dropped at once when you run `/remove` or `/login` again.
 
 ## Deleting your data
 
