@@ -147,63 +147,63 @@ impl Ingest {
         let _permit = self.heavy.acquire().await?;
         let archive = tokio::time::timeout(EXPORT_DOWNLOAD_BUDGET, self.download_archive(&token, export_id, user_id))
             .await.context("export download exceeded its time budget")??;
-        let mut tx = self.db.begin_import(user_id).await?;
-        let (last_ts, total) = match self.import_archive(&mut tx, user_id, archive).await {
-            Ok(imported) => imported,
+        let mut entries = match self.import_archive(archive).await {
+            Ok(entries) => entries,
             Err(error) if error.is::<InvalidExport>() => {
-                tx.rollback().await?;
                 self.db.set_export_id(user_id, None).await?;
                 return Err(error);
             }
             Err(error) => return Err(error),
         };
         let verification = tokio::time::timeout(
-            verification_budget, self.verify_import(&mut tx, &user, last_ts, total),
+            verification_budget, self.verify_import(&user, &mut entries),
         ).await.context("export verification exceeded its time budget")?;
-        let (total, verified_boundary) = match verification {
-            Ok(Some(result)) => result,
+        let verified_boundary = match verification {
+            Ok(Some(verified_boundary)) => verified_boundary,
             Ok(None) => {
-                tx.rollback().await?;
                 self.db.set_export_id(user_id, None).await?;
                 anyhow::bail!("export and catch-up do not match the ListenBrainz count");
             }
             Err(error) if error.is::<PagingLimit>() => {
-                tx.rollback().await?;
                 self.db.set_export_id(user_id, None).await?;
                 return Err(error);
             }
             Err(error) => return Err(error),
         };
-        let total = i32::try_from(total)?;
+        let total = i32::try_from(entries.len())?;
+        // Hold the import transaction only for the final local write, not across archive streaming or HTTP checks.
+        let mut tx = self.db.begin_import(user_id).await?;
+        Db::write_listens(&mut tx, user_id, entries, false).await?;
         Db::complete_import(&mut tx, user_id, verified_boundary).await?;
         tx.commit().await?;
         Ok(Some(total))
     }
 
-    async fn verify_import(
-        &self, tx: &mut crate::db::Tx<'_>, user: &User, mut last_ts: i64, mut total: usize,
-    ) -> Result<Option<(usize, bool)>> {
+    async fn verify_import(&self, user: &User, entries: &mut Vec<Entry>) -> Result<Option<bool>> {
         for _ in 0..2 {
+            let last_ts = entries.last().map_or(0, |e| e.ts);
             let before = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
             let rest = self.pages(&user.lb_name, last_ts, Prio::Background).await;
             let verified_boundary = match rest {
                 Ok(rest) => {
-                    last_ts = rest.iter().map(|e| e.ts).max().unwrap_or(last_ts).max(last_ts);
-                    total += Db::write_listens(tx, user.id, rest, true).await?;
+                    let start = entries.partition_point(|e| e.ts < last_ts);
+                    let mut extra = crate::db::reconcile_overlap(&entries[start..], last_ts, rest);
+                    extra.sort_by_key(|e| e.ts);
+                    entries.extend(extra);
                     false
                 }
                 // An export can already contain more than one API page at its last second.
                 Err(ref e) if matches!(e.downcast_ref(), Some(PagingLimit::SaturatedSecond(ts)) if *ts == last_ts)
-                    && usize::try_from(before).ok() == Some(total) => true,
+                    && usize::try_from(before).ok() == Some(entries.len()) => true,
                 Err(e) => return Err(e),
             };
             let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
             if before == after {
-                if usize::try_from(after).ok() != Some(total) {
-                    tracing::warn!(user_id = user.id, total, upstream_count = after, "export count mismatch");
+                if usize::try_from(after).ok() != Some(entries.len()) {
+                    tracing::warn!(user_id = user.id, total = entries.len(), upstream_count = after, "export count mismatch");
                     return Ok(None);
                 }
-                return Ok(Some((total, verified_boundary)));
+                return Ok(Some(verified_boundary));
             }
         }
         anyhow::bail!("ListenBrainz listen count changed during import verification")
@@ -423,6 +423,13 @@ impl Ingest {
                 }
                 Err(error) => error,
             };
+            if error.is::<crate::lb::RetryableDownload>() {
+                if attempt == 2 {
+                    return Err(error);
+                }
+                tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                continue;
+            }
             let Some(http) = error.downcast_ref::<reqwest::Error>() else { return Err(error) };
             let status = http.status();
             if status == Some(reqwest::StatusCode::NOT_FOUND) {
@@ -450,14 +457,12 @@ impl Ingest {
         unreachable!("last attempt returns")
     }
 
-    async fn import_archive(&self, tx: &mut crate::db::Tx<'_>, user_id: i32, archive: std::fs::File) -> Result<(i64, usize)> {
+    async fn import_archive(&self, archive: std::fs::File) -> Result<Vec<Entry>> {
         let (sender, mut receiver) = mpsc::channel::<Vec<Listen>>(2);
         let reader = tokio::task::spawn_blocking(move || read_export(archive, sender));
-        let (mut last_ts, mut total) = (0, 0);
+        let mut entries = Vec::new();
         while let Some(batch) = receiver.recv().await {
-            let entries = self.db.intern(&batch).await?;
-            last_ts = entries.iter().map(|e| e.ts).max().unwrap_or(last_ts).max(last_ts);
-            total += Db::write_listens(tx, user_id, entries, false).await?;
+            entries.extend(self.db.intern(&batch).await?);
         }
         if let Err(error) = reader.await? {
             use std::io::{Error as IoError, ErrorKind};
@@ -476,7 +481,8 @@ impl Ingest {
             }
             return Err(error);
         }
-        Ok((last_ts, total))
+        entries.sort_by_key(|e| e.ts);
+        Ok(entries)
     }
 }
 
@@ -505,8 +511,8 @@ enum ListenKey {
 
 impl From<&Listen> for ListenKey {
     fn from(listen: &Listen) -> Self {
-        match &listen.recording_msid {
-            Some(id) => Self::Recording(id.clone()),
+        match listen.recording_msid.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => Self::Recording(id.to_owned()),
             None => {
                 let m = &listen.track_metadata;
                 Self::Names(m.artist_name.clone(), m.track_name.clone(), m.release_name.clone())
@@ -672,6 +678,7 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
         let name = file.name()?.into_owned();
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
+        let mut month = Vec::new();
         loop {
             line.clear();
             let bytes = (&mut reader).take(65_537).read_until(b'\n', &mut line)?;
@@ -686,6 +693,10 @@ fn read_export(file: impl Read + Seek, tx: mpsc::Sender<Vec<Listen>>) -> Result<
             let listen: Listen = serde_json::from_slice(&line).with_context(|| format!("bad listen in {name}"))?;
             anyhow::ensure!(listen.listened_at >= 1.0,
                 anyhow::anyhow!("missing or invalid listen timestamp in {name}").context(InvalidExport));
+            month.push(listen);
+        }
+        month.sort_by(|a, b| a.listened_at.total_cmp(&b.listened_at));
+        for listen in month {
             batch.push(listen);
             if batch.len() == 5000 {
                 tx.blocking_send(std::mem::take(&mut batch)).context("receiver gone")?;
@@ -794,8 +805,8 @@ mod tests {
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let one = db.upsert_user(354, "scheduled-one", "token").await?;
         let two = db.upsert_user(355, "scheduled-two", "token").await?;
-        db.finish_index(one, Some(0)).await?;
-        db.finish_index(two, Some(0)).await?;
+        db.finish_index(one).await?;
+        db.finish_index(two).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
@@ -863,6 +874,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_refresh_stops_on_persistent_bot_check_html() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 25, "<html>bot check</html>"); 30]).await;
+        let lb = crate::lb::Lb::with_base(&format!("http://{addr}"), String::new());
+        let result = outage_refresh(&url, lb, 901).await;
+        server.abort();
+        assert_eq!(result?, (5, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn scheduled_refresh_stops_on_cold_connection_refusals() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -924,7 +946,7 @@ mod tests {
         let mut users = Vec::new();
         for discord in first_discord..first_discord + 6 {
             let id = db.upsert_user(discord, &format!("outage-refresh-{discord}"), "token").await?;
-            db.finish_index(id, Some(0)).await?;
+            db.finish_index(id).await?;
             users.push(db.user(id).await?);
         }
         let ingest = super::Ingest::new(db.clone(), lb);
@@ -940,7 +962,7 @@ mod tests {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(395, "failed-page-checkpoint", "token").await?;
-        db.finish_index(id, Some(0)).await?;
+        db.finish_index(id).await?;
         let listens: Vec<_> = (100..1100).map(|ts| serde_json::json!({
             "listened_at": ts, "track_metadata": {"artist_name": "Checkpoint", "track_name": "Song"}
         })).collect();
@@ -976,7 +998,7 @@ mod tests {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(367, "refresh-checkpoint", "token").await?;
-        db.finish_index(id, Some(0)).await?;
+        db.finish_index(id).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
@@ -1048,7 +1070,7 @@ mod tests {
         });
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(discord, &format!("slow-refresh-{discord}"), "token").await?;
-        db.finish_index(id, Some(0)).await?;
+        db.finish_index(id).await?;
         let user = db.user(id).await?;
         let ingest = super::Ingest::new(db.clone(), lb);
         if prio == super::Prio::Command {
@@ -1080,7 +1102,7 @@ mod tests {
         let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, EMPTY), (200, 19, ZERO), (200, 18, EMPTY), (200, 17, ZERO)]).await;
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(353, "recent-refresh", "token").await?;
-        db.finish_index(id, Some(0)).await?;
+        db.finish_index(id).await?;
         let user = db.user(id).await?;
         let ingest = super::Ingest::new(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
         assert!(matches!(ingest.update(&user, crate::lb::Prio::Command).await?, super::Refresh::Complete(0)));
@@ -1368,5 +1390,27 @@ mod tests {
             ts.extend(batch.into_iter().map(|l| l.listened_at as i64));
         }
         assert_eq!(ts, [1, 2, 3]);
+    }
+
+    #[test]
+    fn read_export_sorts_reverse_ordered_listens_across_batch_split() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let body: String = (1..=5_050)
+            .rev()
+            .map(|ts| format!(r#"{{"listened_at":{ts}.0,"track_metadata":{{"artist_name":"A","track_name":"T{ts}"}}}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        zip.start_file("listens/2025/01.jsonl", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+        let archive = zip.finish().unwrap().into_inner();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        super::read_export(std::io::Cursor::new(archive), tx).unwrap();
+        let mut ts = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            ts.extend(batch.into_iter().map(|l| l.listened_at as i64));
+        }
+        assert_eq!(ts.len(), 5_050);
+        assert!(ts.windows(2).all(|w| w[0] <= w[1]));
     }
 }

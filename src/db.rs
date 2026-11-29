@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use anyhow::Result;
@@ -16,7 +16,7 @@ pub type Tx<'a> = Transaction<'a, Postgres>;
 
 /// Methods take raw Discord ids and hash them here (see `Crypto::id`); the database never sees a raw id.
 #[derive(Clone)]
-pub struct Db(pub PgPool, pub Arc<Crypto>);
+pub struct Db(pub PgPool, pub Arc<Crypto>, pub(crate) Arc<RwLock<HashSet<i64>>>);
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct User {
@@ -64,12 +64,18 @@ pub enum Kind {
 pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
     let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
     sqlx::migrate!().run(&pool).await?;
-    let db = Db(pool, crypto);
+    let mut db = Db(pool, crypto, Arc::default());
     db.migrate_hashed_ids().await?;
+    let registered: Vec<i64> = sqlx::query_scalar("SELECT discord_hash FROM users").fetch_all(&db.0).await?;
+    db.2 = Arc::new(RwLock::new(registered.into_iter().collect()));
     Ok(db)
 }
 
 impl Db {
+    #[cfg(test)]
+    pub fn is_registered(&self, discord_id: i64) -> bool {
+        self.2.read().unwrap().contains(&self.1.id(discord_id))
+    }
     /// One-time conversion for databases from before migration 0003 (see `hash_ids`), recorded in `app_state`.
     async fn migrate_hashed_ids(&self) -> Result<()> {
         let mut tx = self.0.begin().await?;
@@ -146,7 +152,7 @@ impl Db {
         let id = match inserted {
             Some(id) => id,
             None => {
-                let old: User = sqlx::query_as("SELECT * FROM users WHERE discord_hash = $1 FOR UPDATE")
+                let old: User = sqlx::query_as("SELECT * FROM users WHERE discord_hash = $1 FOR NO KEY UPDATE")
                     .bind(hash).fetch_one(&mut *tx).await?;
                 if !old.lb_name.eq_ignore_ascii_case(lb_name) {
                     clear_listening_data(&mut tx, old.id).await?;
@@ -157,6 +163,7 @@ impl Db {
             }
         };
         tx.commit().await?;
+        self.2.write().unwrap().insert(hash);
         Ok(id)
     }
 
@@ -164,8 +171,10 @@ impl Db {
         let mut tx = self.0.begin().await?;
         sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(id).fetch_one(&mut *tx).await?;
         clear_listening_data(&mut tx, id).await?;
-        sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(&mut *tx).await?;
+        let hash: i64 = sqlx::query_scalar("DELETE FROM users WHERE id = $1 RETURNING discord_hash")
+            .bind(id).fetch_one(&mut *tx).await?;
         tx.commit().await?;
+        self.2.write().unwrap().remove(&hash);
         Ok(())
     }
 
@@ -207,8 +216,13 @@ impl Db {
         let mut artist_names: Vec<String> = listens.iter().map(|l| l.track_metadata.artist_name.clone()).collect();
         artist_names.sort_unstable();
         artist_names.dedup();
-        sqlx::query("INSERT INTO artists (name) SELECT * FROM unnest($1::text[]) ON CONFLICT DO NOTHING")
-            .bind(&artist_names).execute(&self.0).await?;
+        sqlx::query(
+            "INSERT INTO artists (name)
+             SELECT DISTINCT ON (lower(x)) x FROM unnest($1::text[]) x
+             WHERE NOT EXISTS (SELECT 1 FROM artists a WHERE a.base_id IS NULL AND lower(a.name) = lower(x))
+             ORDER BY lower(x), x ON CONFLICT DO NOTHING",
+        )
+        .bind(&artist_names).execute(&self.0).await?;
         let artists: HashMap<String, i32> = sqlx::query_as(
             "SELECT x, a.id FROM unnest($1::text[]) x JOIN artists a ON a.base_id IS NULL AND lower(a.name) = lower(x)",
         )
@@ -243,7 +257,7 @@ impl Db {
         if !lengths.is_empty() {
             let (ids, lengths): (Vec<_>, Vec<_>) = lengths.into_iter().unzip();
             sqlx::query("UPDATE tracks t SET length_ms = x.len
-                         FROM unnest($1::int[], $2::int[]) x(id, len) WHERE t.id = x.id AND t.length_ms IS NULL")
+                         FROM unnest($1::int[], $2::int[]) x(id, len) WHERE t.id = x.id AND coalesce(t.length_ms, 0) = 0")
                 .bind(ids).bind(lengths).execute(&self.0).await?;
         }
         Ok(listens
@@ -283,6 +297,7 @@ impl Db {
             "INSERT INTO {table} (base_id, mbid, name{extra})
              SELECT x.id, x.mbid::uuid, t.name{select_extra}
              FROM unnest($1::int[], $2::text[]) x(id, mbid) JOIN {table} t ON t.id = x.id
+             WHERE NOT EXISTS (SELECT 1 FROM {table} v WHERE v.base_id = x.id AND v.mbid = x.mbid::uuid)
              ORDER BY x.id, x.mbid ON CONFLICT DO NOTHING"
         ))).bind(&ids).bind(&mbids).execute(&self.0).await?;
         let rows: Vec<(i32, String, i32)> = sqlx::query_as(AssertSqlSafe(format!(
@@ -353,7 +368,10 @@ impl Db {
                     CASE WHEN v.conflict THEN NULL ELSE t.length_ms END,
                     CASE WHEN v.conflict OR (t.mbid IS NULL AND t.lookup_retry_after > now()) THEN 0 ELSE t.released END
              FROM tracks t CROSS JOIN LATERAL (
-                 SELECT EXISTS (SELECT 1 FROM tracks v WHERE v.base_id = t.id AND v.mbid IS DISTINCT FROM t.mbid) AS conflict
+                 SELECT (
+                     EXISTS (SELECT 1 FROM tracks v WHERE v.base_id = t.id AND v.mbid <> t.mbid)
+                     OR (t.mbid IS NULL AND (SELECT count(*) FROM tracks v WHERE v.base_id = t.id) > 1)
+                 ) AS conflict
              ) v WHERE t.id = ANY($1)").bind(ids).fetch_all(&self.0).await?;
         Ok(rows.into_iter().map(|(id, mbid, length_ms, released)| (id, TrackFacts { mbid, length_ms, released })).collect())
     }
@@ -365,7 +383,7 @@ impl Db {
     }
 
     /// Record successful name lookups and clear any previous retry delay.
-    pub async fn set_track_mbids(&self, ids: &[i32], mbids: &[Option<String>]) -> Result<()> {
+    pub async fn set_track_mbids(&self, ids: &[i32], mbids: &[&str]) -> Result<()> {
         sqlx::query(
             "UPDATE tracks t SET mbid = x.m::uuid, released = NULL, lookup_retry_after = NULL
              FROM unnest($1::int[], $2::text[]) x(id, m) WHERE t.id = x.id AND t.mbid IS NULL",
@@ -392,7 +410,7 @@ impl Db {
         Ok(sqlx::query_as(
             "SELECT DISTINCT ON (t.artist_id) t.artist_id, t.id FROM tracks t JOIN user_tracks c ON c.track_id = t.id
              JOIN artists a ON a.id = t.artist_id
-             WHERE t.artist_id = ANY($1) AND a.mbid IS NULL AND
+             WHERE t.artist_id = ANY($1) AND t.base_id IS NULL AND a.mbid IS NULL AND
                  length(a.name) + length(t.name) <= $2 AND btrim(a.name) <> '' AND btrim(t.name) <> '' AND
                  (a.lookup_retry_after IS NULL OR a.lookup_retry_after <= now())
              GROUP BY t.artist_id, t.id ORDER BY t.artist_id, sum(c.plays) DESC, t.id",
@@ -467,11 +485,14 @@ impl Db {
     ) -> Result<HashMap<(i32, String), i32>> {
         let set: HashSet<(i32, &str)> = pairs.collect();
         let (ids, names): (Vec<i32>, Vec<&str>) = set.into_iter().unzip();
+        let base_only = if table == "tracks" { " AND t.base_id IS NULL" } else { "" };
         sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (artist_id, name) SELECT * FROM unnest($1::int[], $2::text[]) ORDER BY 1, 2 ON CONFLICT DO NOTHING"
+            "INSERT INTO {table} (artist_id, name)
+             SELECT DISTINCT ON (x.a, lower(x.n)) x.a, x.n FROM unnest($1::int[], $2::text[]) x(a, n)
+             WHERE NOT EXISTS (SELECT 1 FROM {table} t WHERE t.artist_id = x.a AND lower(t.name) = lower(x.n){base_only})
+             ORDER BY x.a, lower(x.n), x.n ON CONFLICT DO NOTHING"
         )))
         .bind(&ids).bind(&names).execute(&self.0).await?;
-        let base_only = if table == "tracks" { " AND t.base_id IS NULL" } else { "" };
         let rows: Vec<(i32, String, i32)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT x.a, x.n, t.id FROM unnest($1::int[], $2::text[]) x(a, n)
              JOIN {table} t ON t.artist_id = x.a AND lower(t.name) = lower(x.n){base_only}"
@@ -505,7 +526,7 @@ impl Db {
     /// Appends a bounded page set, reconciling overlap with the last stored second.
     pub async fn append_listens(&self, user_id: i32, entries: Vec<Entry>) -> Result<usize> {
         let mut tx = self.0.begin().await?;
-        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(user_id).fetch_one(&mut *tx).await?;
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE").bind(user_id).fetch_one(&mut *tx).await?;
         let added = Self::write_listens(&mut tx, user_id, entries, true).await?;
         tx.commit().await?;
         Ok(added)
@@ -539,60 +560,24 @@ impl Db {
         };
         let newest_stored = pending.last().map_or(i64::MIN, |e| e.ts);
         if overlap {
-            let mut sources = HashMap::<u64, Vec<(i32, i32)>>::new();
-            let mut names = HashMap::<(i32, i32, bool), usize>::new();
+            let mut edge = Vec::new();
             if entries[0].ts <= newest_stored {
                 let mut previous = seq;
-                let mut edge = &pending;
+                let mut page = &pending;
                 let mut older;
                 loop {
-                    for e in edge.iter().rev().take_while(|e| e.ts == newest_stored) {
-                        if e.source != 0 {
-                            sources.entry(e.source).or_default().push((e.track, e.album));
-                        }
-                        *names.entry((e.track, e.album, e.source != 0)).or_default() += 1;
-                    }
-                    if previous == 0 || edge.first().is_none_or(|e| e.ts < newest_stored) {
+                    edge.extend(page.iter().rev().take_while(|e| e.ts == newest_stored).copied());
+                    if previous == 0 || page.first().is_none_or(|e| e.ts < newest_stored) {
                         break;
                     }
                     previous -= 1;
                     let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 AND seq = $2")
                         .bind(user_id).bind(previous).fetch_one(&mut **tx).await?;
                     older = history::decode(&data)?;
-                    edge = &older;
+                    page = &older;
                 }
             }
-            // Prefer stable MSIDs. Legacy rows without one can still be matched by name and occurrence.
-            let mut unmatched = Vec::new();
-            for e in entries {
-                if e.ts > newest_stored {
-                    unmatched.push(e);
-                } else if e.ts == newest_stored {
-                    let matched = (e.source != 0).then(|| sources.get_mut(&e.source)).flatten().and_then(Vec::pop);
-                    if let Some((track, album)) = matched {
-                        // A mapping can change the names after import. Consume the stored names.
-                        *names.get_mut(&(track, album, true)).expect("stored source has names") -= 1;
-                    } else {
-                        unmatched.push(e);
-                    }
-                }
-            }
-            unmatched.retain(|e| {
-                if e.ts != newest_stored {
-                    return true;
-                }
-                for known in [false, true] {
-                    if known && e.source != 0 {
-                        break;
-                    }
-                    if let Some(count) = names.get_mut(&(e.track, e.album, known)) && *count > 0 {
-                        *count -= 1;
-                        return false;
-                    }
-                }
-                true
-            });
-            entries = unmatched;
+            entries = reconcile_overlap(&edge, newest_stored, entries);
         } else {
             anyhow::ensure!(entries[0].ts >= newest_stored, "export listens are out of order");
         }
@@ -622,7 +607,9 @@ impl Db {
             }
         }
         bump(tx, "user_tracks", "track_id", user_id, &tracks).await?;
-        bump(tx, "user_albums", "album_id", user_id, &albums).await?;
+        if !albums.is_empty() {
+            bump(tx, "user_albums", "album_id", user_id, &albums).await?;
+        }
         if !identities.is_empty() {
             bump(tx, "user_artist_identities", "artist_id", user_id, &identities).await?;
         }
@@ -644,14 +631,14 @@ impl Db {
     }
 
     pub async fn complete_import(tx: &mut Tx<'_>, user_id: i32, verified_boundary: bool) -> Result<()> {
-        sqlx::query("UPDATE users SET indexed = true, count_offset = 0, lb_token = NULL, export_id = NULL, export_requested_at = NULL,
+        sqlx::query("UPDATE users SET indexed = true, lb_token = NULL, export_id = NULL, export_requested_at = NULL,
                             export_boundary_verified = $2 WHERE id = $1")
             .bind(user_id).bind(verified_boundary).execute(&mut **tx).await?;
         Ok(())
     }
 
     #[cfg(test)]
-    pub async fn finish_index(&self, user_id: i32, _lb_count: Option<i64>) -> Result<()> {
+    pub async fn finish_index(&self, user_id: i32) -> Result<()> {
         let mut tx = self.0.begin().await?;
         Self::complete_import(&mut tx, user_id, false).await?;
         Ok(tx.commit().await?)
@@ -684,20 +671,21 @@ impl Db {
     /// Server WhoKnows when `guild` is given, otherwise bot-wide (private users excluded).
     pub async fn who_knows(&self, kind: Kind, id: i32, guild: Option<i64>) -> Result<Vec<WkRow>> {
         let (table, col) = counter_table(kind);
-        let sql = match guild {
-            Some(_) => format!(
+        Ok(match guild {
+            Some(guild) => sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
                  FROM {table} c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $2
                  JOIN users u ON u.id = c.user_id
                  WHERE c.{col} = $1 ORDER BY c.plays DESC, u.id LIMIT 15"
-            ),
-            None => format!(
+            )))
+            .bind(id).bind(self.1.id(guild)).fetch_all(&self.0).await?,
+            None => sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT u.lb_name AS name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
                  FROM {table} c JOIN users u ON u.id = c.user_id
-                 WHERE c.{col} = $1 AND (NOT u.private OR $2::bigint IS NOT NULL) ORDER BY c.plays DESC, u.id LIMIT 15"
-            ),
-        };
-        Ok(sqlx::query_as(AssertSqlSafe(sql)).bind(id).bind(guild.map(|g| self.1.id(g))).fetch_all(&self.0).await?)
+                 WHERE c.{col} = $1 AND NOT u.private ORDER BY c.plays DESC, u.id LIMIT 15"
+            )))
+            .bind(id).fetch_all(&self.0).await?,
+        })
     }
 
     pub async fn plays(&self, kind: Kind, id: i32, user_id: i32, global: bool) -> Result<i32> {
@@ -717,12 +705,15 @@ impl Db {
         if from == i64::MIN {
             let rows = Self::history_chunks(&self.0, user, guild, None, None).await?;
             let Some(&(total, _, _)) = rows.first() else { return Ok(None) };
-            let mut entries = Vec::with_capacity(rows.len() * CHUNK);
-            for (_, _, data) in rows.into_iter().rev() {
-                if let Some(data) = data {
-                    entries.extend(history::decode(&data)?);
+            let entries = tokio::task::spawn_blocking(move || -> Result<Vec<Entry>> {
+                let mut entries = Vec::with_capacity(rows.len() * CHUNK);
+                for (_, _, data) in rows.into_iter().rev() {
+                    if let Some(data) = data {
+                        entries.extend(history::decode(&data)?);
+                    }
                 }
-            }
+                Ok(entries)
+            }).await??;
             return Ok(Some((entries, total)));
         }
 
@@ -740,7 +731,7 @@ impl Db {
                 let chunk = history::decode(&data)?;
                 let first = chunk.partition_point(|entry| entry.ts < from);
                 entries.extend(chunk[first..].iter().rev().copied());
-                if first > 0 {
+                if first > 0 || seq == 0 {
                     break 'read;
                 }
                 before = Some(seq);
@@ -853,21 +844,23 @@ impl Db {
 
     /// Only users registered with the bot are kept.
     pub async fn add_members(&self, guild: i64, members: &[(i64, String)]) -> Result<()> {
-        self.write_members(&self.0, guild, members).await
+        let hashed: Vec<(i64, &str)> = members.iter().map(|(id, name)| (self.1.id(*id), name.as_str())).collect();
+        self.write_members(&self.0, guild, &hashed).await
     }
 
     pub async fn replace_members(&self, guild: i64, members: Vec<(i64, String)>) -> Result<()> {
         let mut tx = self.0.begin().await?;
-        let ids: Vec<i64> = members.iter().map(|(id, _)| self.1.id(*id)).collect();
+        let hashed: Vec<(i64, &str)> = members.iter().map(|(id, name)| (self.1.id(*id), name.as_str())).collect();
+        let ids: Vec<i64> = hashed.iter().map(|(id, _)| *id).collect();
         sqlx::query("DELETE FROM guild_members gm WHERE gm.guild_hash = $1 AND NOT EXISTS (
-                     SELECT 1 FROM users u WHERE u.id = gm.user_id AND u.discord_hash = ANY($2))")
+                     SELECT 1 FROM users u JOIN unnest($2::bigint[]) h ON h = u.discord_hash WHERE u.id = gm.user_id)")
             .bind(self.1.id(guild)).bind(&ids).execute(&mut *tx).await?;
-        self.write_members(&mut *tx, guild, &members).await?;
+        self.write_members(&mut *tx, guild, &hashed).await?;
         Ok(tx.commit().await?)
     }
 
-    async fn write_members<'e>(&self, executor: impl sqlx::PgExecutor<'e>, guild: i64, members: &[(i64, String)]) -> Result<()> {
-        let (ids, names): (Vec<i64>, Vec<&str>) = members.iter().map(|(i, n)| (self.1.id(*i), n.as_str())).unzip();
+    async fn write_members<'e>(&self, executor: impl sqlx::PgExecutor<'e>, guild: i64, members: &[(i64, &str)]) -> Result<()> {
+        let (ids, names): (Vec<i64>, Vec<&str>) = members.iter().copied().unzip();
         sqlx::query(
             "INSERT INTO guild_members (guild_hash, user_id, name)
              SELECT $1, u.id, m.n FROM unnest($2::bigint[], $3::text[]) m(d, n) JOIN users u ON u.discord_hash = m.d
@@ -903,6 +896,50 @@ impl Db {
     }
 }
 
+/// Filters `entries` against stored listens at `newest_stored`, matching recording MSIDs first then (track, album) counts.
+pub(crate) fn reconcile_overlap(edge: &[Entry], newest_stored: i64, entries: Vec<Entry>) -> Vec<Entry> {
+    let mut sources = HashMap::<u64, Vec<(i32, i32)>>::new();
+    let mut names = HashMap::<(i32, i32, bool), usize>::new();
+    for e in edge {
+        if e.ts == newest_stored {
+            if e.source != 0 {
+                sources.entry(e.source).or_default().push((e.track, e.album));
+            }
+            *names.entry((e.track, e.album, e.source != 0)).or_default() += 1;
+        }
+    }
+    let mut unmatched = Vec::new();
+    for e in entries {
+        if e.ts > newest_stored {
+            unmatched.push(e);
+        } else if e.ts == newest_stored {
+            let matched = (e.source != 0).then(|| sources.get_mut(&e.source)).flatten().and_then(Vec::pop);
+            if let Some((track, album)) = matched {
+                // A mapping can change the names after import. Consume the stored names.
+                *names.get_mut(&(track, album, true)).expect("stored source has names") -= 1;
+            } else {
+                unmatched.push(e);
+            }
+        }
+    }
+    unmatched.retain(|e| {
+        if e.ts != newest_stored {
+            return true;
+        }
+        for known in [false, true] {
+            if known && e.source != 0 {
+                break;
+            }
+            if let Some(count) = names.get_mut(&(e.track, e.album, known)) && *count > 0 {
+                *count -= 1;
+                return false;
+            }
+        }
+        true
+    });
+    unmatched
+}
+
 fn counter_table(kind: Kind) -> (&'static str, &'static str) {
     match kind {
         Kind::Artist => ("user_artists", "artist_id"),
@@ -927,7 +964,7 @@ async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
     sqlx::query("DELETE FROM user_artist_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_artists WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM history WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
-    sqlx::query("UPDATE users SET listens = 0, last_ts = 0, count_offset = 0, obscurity = NULL, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
+    sqlx::query("UPDATE users SET listens = 0, last_ts = 0, obscurity = NULL, export_boundary_verified = false WHERE id = $1").bind(user_id).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -1023,7 +1060,7 @@ mod tests {
         assert_eq!(db.find(Kind::Track, "Radiohead feat. X", Some("Creep (Remastered)")).await?.map(|r| r.0), Some(track));
         assert_eq!(db.user(a).await?.last_ts, 300);
         assert_eq!(db.user(a).await?.listens, 3, "duplicate timestamp must not be counted");
-        db.finish_index(a, Some(5)).await?;
+        db.finish_index(a).await?;
         assert!(db.user(a).await?.indexed);
         assert_eq!(db.user(a).await?.lb_token, None, "the token is deleted once the first index is done");
         // Only users who listened in the last 30 days get the background refresh.
@@ -1103,7 +1140,7 @@ mod tests {
         let history = db.intern(&[listen(200, "Audit Artist", "Song", None)]).await?;
         let track = history[0].track;
         db.store(id, history.clone(), true).await?;
-        db.finish_index(id, Some(1)).await?;
+        db.finish_index(id).await?;
         let first = db.user(id).await?;
 
         db.toggle_private(id).await?;
@@ -1127,7 +1164,7 @@ mod tests {
         assert!(db.history(&first, None).await?.unwrap().is_empty());
         assert_eq!(db.upsert_user(discord_id, "second", "token").await?, id);
         assert!(!db.user(id).await?.indexed);
-        db.finish_index(id, None).await?;
+        db.finish_index(id).await?;
         db.store(id, history.clone(), false).await?;
         assert!(db.history(&first, None).await?.is_none());
         assert_eq!(db.history(&db.user(id).await?, None).await?, Some(history.clone()));
@@ -1255,7 +1292,7 @@ mod tests {
         // A lookup that finds nothing marks the track as looked up; one that finds an id leaves its facts to fetch.
         let found = "13dd61c7-0000-4000-8000-000000000001";
         db.retry_track_lookups_later(&[tune]).await?;
-        db.set_track_mbids(&[lone], &[Some(found.into())]).await?;
+        db.set_track_mbids(&[lone], &[found]).await?;
         db.set_track_facts(&[song], &[crate::lb::RecordingFacts { length_ms: 200_000, released: 19_940_822 }]).await?;
         // A late answer for the same track doesn't replace what is known.
         db.set_track_facts(&[song], &[crate::lb::RecordingFacts::default()]).await?;
@@ -1298,7 +1335,11 @@ mod tests {
 
         db.migrate_hashed_ids().await?;
         db.migrate_hashed_ids().await?; // runs once: a second start must not hash the ids again
-        let other = Db(db.0.clone(), Arc::new(crate::crypto::Crypto::from_base64("HxwdHh8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo=")?));
+        let other = Db(
+            db.0.clone(),
+            Arc::new(crate::crypto::Crypto::from_base64("HxwdHh8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo=")?),
+            Arc::default(),
+        );
         assert!(other.migrate_hashed_ids().await.is_err(), "a different TOKEN_KEY must be refused");
         let user = db.user_by_discord(discord).await?.expect("user found by its raw discord id");
         assert_eq!((user.id, user.discord_hash), (id, db.1.id(discord)));
@@ -1309,6 +1350,60 @@ mod tests {
 
         db.0.close().await;
         sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}"))).execute(&admin).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_exact_track_identity_does_not_conflict_with_null_base_and_is_excluded_from_artist_lookup() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let u = db.upsert_user(212, "single-identity", "token").await?;
+        assert!(db.is_registered(212));
+
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let artist = format!("Identity Conflict Artist {uniq}");
+        let unmapped = listen(100, &artist, "Exact First", None);
+        let entries = db.intern(&[unmapped]).await?;
+        let track = entries[0].track;
+        db.store(u, entries, true).await?;
+
+        let exact_mbid = "7a3c9e00-0000-4000-8000-000000000001";
+        // intern_identities + save_mapping would set base mbid via save_mapping; simulate a base row whose
+        // mbid stays NULL while a single exact identity row exists for the base track.
+        db.intern_identities("tracks", std::iter::once((track, exact_mbid))).await?;
+        let facts = db.track_facts(&[track]).await?;
+        assert_eq!(facts[&track], TrackFacts { mbid: None, length_ms: None, released: None });
+
+        let (artist_id, _) = db.find(Kind::Artist, &artist, None).await?.unwrap();
+        let identity_id: i32 = sqlx::query_scalar("SELECT id FROM tracks WHERE base_id = $1").bind(track).fetch_one(&db.0).await?;
+        assert_ne!(identity_id, track);
+        // If only identity rows appear with no eligible base track, artist_lookup_tracks must not return an identity row.
+        sqlx::query("UPDATE tracks SET name = '   ' WHERE id = $1").bind(track).execute(&db.0).await?;
+        assert!(db.artist_lookup_tracks(&[artist_id]).await?.is_empty());
+
+        db.delete_user(u).await?;
+        assert!(!db.is_registered(212));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cross_chunk_same_second_overlap_reconciles() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let u = db.upsert_user(213, "chunk-edge", "token").await?;
+        // Store CHUNK + 2 listens all at ts=500 so seq 0 and seq 1 both hold ts=500.
+        let mut batch = vec![listen(500, "Edge Artist", "Edge Track", None); CHUNK + 2];
+        for (i, l) in batch.iter_mut().enumerate() {
+            l.recording_msid = Some(format!("msid-{i}"));
+        }
+        let entries = db.intern(&batch).await?;
+        db.store(u, entries, true).await?;
+
+        // Appending the trailing listen again (same second and msid) must deduplicate across chunks.
+        let overlap = db.intern(&[batch.last().unwrap().clone()]).await?;
+        assert_eq!(db.append_listens(u, overlap).await?, 0);
+        assert_eq!(db.user(u).await?.listens, CHUNK as i32 + 2);
+        db.delete_user(u).await?;
         Ok(())
     }
 }

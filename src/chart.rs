@@ -1435,7 +1435,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
-        let db = crate::db::Db(pool, Arc::new(crate::crypto::test_crypto()));
+        let db = crate::db::Db(pool, Arc::new(crate::crypto::test_crypto()), Default::default());
         let bot = crate::meta::tests::bot(db, lb);
         let id = "e97f805a-ab48-4c52-855e-07049142113d";
         let cover_id = "e97f805a-ab48-4c52-855e-07049142113e";

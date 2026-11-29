@@ -62,7 +62,7 @@ impl Crypto {
     }
 
     pub fn decrypt(&self, data: &[u8], owner: i64) -> Result<String> {
-        ensure!(data.len() > 1 + 24 + 16 && data[0] == TOKEN_V2, "stored token has an unknown format");
+        ensure!(data.len() >= 1 + 24 + 16 && data[0] == TOKEN_V2, "stored token has an unknown format");
         let (nonce, ct) = data[1..].split_at(24);
         let nonce = XNonce::try_from(nonce).context("bad nonce")?;
         let plain = self
@@ -73,7 +73,7 @@ impl Crypto {
     }
 
     pub fn decrypt_legacy(&self, data: &[u8]) -> Result<String> {
-        ensure!(data.len() > 12, "stored token too short");
+        ensure!(data.len() >= 12 + 16, "stored token too short");
         let (nonce, ct) = data.split_at(12);
         let nonce = Nonce::try_from(nonce).context("bad nonce")?;
         let plain = self.legacy.decrypt(&nonce, ct).map_err(|_| anyhow!("token decryption failed"))?;
@@ -105,6 +105,33 @@ mod tests {
         assert_ne!(c.encrypt("secret-token", 42), enc);
         assert!(c.decrypt(&c.encrypt_legacy("secret-token"), 42).is_err());
         assert_eq!(c.decrypt_legacy(&c.encrypt_legacy("secret-token")).unwrap(), "secret-token");
+
+        let empty = c.encrypt("", 42);
+        assert_eq!(c.decrypt(&empty, 42).unwrap(), "");
+        let empty_legacy = c.encrypt_legacy("");
+        assert_eq!(c.decrypt_legacy(&empty_legacy).unwrap(), "");
+
+        let mut wrong_version = enc.clone();
+        wrong_version[0] = 99;
+        assert!(c.decrypt(&wrong_version, 42).is_err());
+        let mut tampered = enc.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(c.decrypt(&tampered, 42).is_err());
+        assert!(c.decrypt(&enc[..enc.len() - 1], 42).is_err());
+        assert!(c.decrypt(&[], 42).is_err());
+
+        let mut tampered_legacy = empty_legacy.clone();
+        let last = tampered_legacy.len() - 1;
+        tampered_legacy[last] ^= 1;
+        assert!(c.decrypt_legacy(&tampered_legacy).is_err());
+        assert!(c.decrypt_legacy(&empty_legacy[..empty_legacy.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn key_validation_rejects_bad_base64_and_length() {
+        assert!(super::Crypto::from_base64("not base64!").is_err());
+        assert!(super::Crypto::from_base64("AAECAw==").is_err());
     }
 
     #[test]

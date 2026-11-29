@@ -2,9 +2,12 @@
 //! timestamp delta, track ID and album ID as varints. Extended chunks also encode exact recording
 //! and artist IDs and a source fingerprint. Both formats compress the records using zstd.
 
+use std::io::Read;
+
 use anyhow::{Context, Result, bail};
 
 pub const CHUNK: usize = 4096;
+const MAX_RAW: usize = CHUNK * 64;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Entry {
@@ -27,7 +30,7 @@ impl Entry {
 
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
     let extended = entries.iter().any(|e| e.recording != 0 || e.artist != 0 || e.source != 0);
-    let mut raw = Vec::with_capacity(entries.len() * 6);
+    let mut raw = Vec::with_capacity(entries.len() * if extended { 18 } else { 6 });
     let mut prev = 0i64;
     for e in entries {
         put(&mut raw, (e.ts - prev) as u64);
@@ -40,7 +43,7 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
         }
         prev = e.ts;
     }
-    let compressed = zstd::bulk::compress(&raw, 9).expect("zstd compress into Vec cannot fail");
+    let compressed = zstd::bulk::compress(&raw, 3).expect("zstd compress into Vec cannot fail");
     if extended {
         let mut versioned = Vec::with_capacity(compressed.len() + 1);
         // Legacy chunks start with zstd's frame magic, not this format byte.
@@ -54,7 +57,12 @@ pub fn encode(entries: &[Entry]) -> Vec<u8> {
 
 pub fn decode(data: &[u8]) -> Result<Vec<Entry>> {
     let extended = data.first() == Some(&1);
-    let raw = zstd::stream::decode_all(&data[usize::from(extended)..]).context("history chunk is not valid zstd")?;
+    let payload = &data[usize::from(extended)..];
+    anyhow::ensure!(!payload.is_empty(), "empty history chunk");
+    let mut decoder = zstd::stream::Decoder::new(payload).context("history chunk is not valid zstd")?.take(MAX_RAW as u64 + 1);
+    let mut raw = Vec::new();
+    decoder.read_to_end(&mut raw).context("history chunk is not valid zstd")?;
+    anyhow::ensure!(raw.len() <= MAX_RAW, "history chunk exceeds size limit");
     let mut out = Vec::with_capacity(raw.len() / 6);
     let (mut pos, mut prev) = (0usize, 0i64);
     while pos < raw.len() {
@@ -106,5 +114,31 @@ mod tests {
         assert_eq!(decode(&data).unwrap(), entries);
         assert!(data.len() < CHUNK * 4, "{} bytes for {CHUNK} listens", data.len());
         assert!(decode(&encode(&[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn extended_v1_roundtrip_and_corruption() {
+        let entries = vec![
+            Entry { ts: 1_700_000_000, track: 10, album: 2, recording: 0, artist: 55, source: u64::MAX },
+            Entry { ts: 1_700_000_000, track: 11, album: 0, recording: 99, artist: 0, source: 1 },
+        ];
+        assert_eq!(entries[0].recording_key(), 10);
+        assert_eq!(entries[1].recording_key(), 99);
+        let enc = encode(&entries);
+        assert_eq!(enc[0], 1);
+        assert_eq!(decode(&enc).unwrap(), entries);
+
+        assert!(decode(&[]).is_err());
+        assert!(decode(&[1]).is_err());
+        // Truncated varint inside compressed v1 payload.
+        let truncated = zstd::bulk::compress(&[0x80], 3).unwrap();
+        let mut bad = vec![1];
+        bad.extend(truncated);
+        assert!(decode(&bad).is_err());
+        // Overlong varint (> 10 continuation bytes).
+        let overlong = zstd::bulk::compress(&[0x80; 11], 3).unwrap();
+        let mut bad_long = vec![1];
+        bad_long.extend(overlong);
+        assert!(decode(&bad_long).is_err());
     }
 }

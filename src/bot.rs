@@ -1756,7 +1756,7 @@ mod tests {
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let ctx = Ctx { received: Instant::now(), discord_id: 397, guild: None, name: "Weekly chart".into() };
         let id = db.upsert_user(ctx.discord_id, "weekly-chart", "token").await?;
-        db.finish_index(id, None).await?;
+        db.finish_index(id).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let listens = serde_json::json!({"payload":{"listens":[{
@@ -1803,7 +1803,7 @@ mod tests {
             track_metadata: TrackMetadata { artist_name: "Saved".into(), track_name: "Track".into(), ..Default::default() },
         }]).await?;
         db.store(id, entries, true).await?;
-        db.finish_index(id, None).await?;
+        db.finish_index(id).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = crate::lb::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let (unblock, wait) = tokio::sync::oneshot::channel();
