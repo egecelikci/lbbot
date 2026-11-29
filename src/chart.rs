@@ -717,21 +717,23 @@ impl Bot {
         }).collect();
         let (mut found, mut incomplete) = chart_request(deadline, lb.lookup_many(&lookup)).await;
         found.resize(items.len(), Value::Null);
+        if found.iter().any(|r| r["recording_mbid"].is_string() || r["artist_mbids"][0].is_string()) {
+            let tracks: Vec<_> = key.2.iter().map(|&(track, _)| track).collect();
+            let db = self.db().clone();
+            let mappings = found.clone();
+            let save_deadline = deadline.min(tokio::time::Instant::now() + METADATA_REQUEST_LIMIT);
+            tokio::spawn(async move {
+                if let Ok(Err(error)) = tokio::time::timeout_at(save_deadline, crate::meta::save_found(&db, &tracks, &mappings)).await {
+                    tracing::warn!(?error, "storing a chart's lookups failed");
+                }
+            });
+        }
         let mut recordings: Vec<_> = found.iter().zip(known)
             .filter_map(|(mapping, &id)| mapping["recording_mbid"].as_str().or(id))
             .collect();
         recordings.sort_unstable();
         recordings.dedup();
-        let tracks: Vec<_> = key.2.iter().map(|&(track, _)| track).collect();
-        let save = async {
-            if found.iter().all(Value::is_null) {
-                return;
-            }
-            if let Ok(Err(error)) = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + METADATA_REQUEST_LIMIT), self.save_found(&tracks, &found)).await {
-                tracing::warn!(?error, "storing a chart's lookups failed");
-            }
-        };
-        let ((), (releases, failed)) = tokio::join!(save, chart_request(deadline, lb.recording_releases(&recordings)));
+        let (releases, failed) = chart_request(deadline, lb.recording_releases(&recordings)).await;
         incomplete |= failed;
         if kind == Kind::Track {
             let fallback: Vec<_> = items.iter().zip(known).map(|(&item, id)| {
@@ -1376,6 +1378,47 @@ mod tests {
         let same_release = serde_json::json!({"release_mbid":release, "caa_release_mbid":release, "caa_id": 42});
         let (_, covers) = chart_covers(Kind::Album, Some(album), &same_release, &page, &HashMap::new());
         assert_eq!(covers[2], cover_url(&same_release));
+    }
+
+    #[tokio::test]
+    async fn chart_metadata_returns_before_a_blocked_mapping_write() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use crate::lb::{Listen, TrackMetadata};
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let title = format!("Example Track {} {}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
+        let track = db.intern(&[Listen {
+            listened_at: 100.0, recording_msid: None,
+            track_metadata: TrackMetadata {
+                artist_name: "Chart Mapping Write Test".into(), track_name: title.clone(), ..Default::default()
+            },
+        }]).await?[0].track;
+        assert!(db.track_facts(&[track]).await?[&track].mbid.is_none());
+        let recording = "e97f805a-ab48-4c52-855e-070491421141";
+        const HIT: &str = r#"[{"index":0,"recording_mbid":"e97f805a-ab48-4c52-855e-070491421141","artist_credit_name":"Chart Mapping Write Test"}]"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 20, HIT), (200, 20, "{}")]).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let mut blocker = db.0.begin().await?;
+        sqlx::query("SELECT id FROM tracks WHERE id = $1 FOR UPDATE").bind(track).fetch_one(&mut *blocker).await?;
+        let metadata = tokio::time::timeout(Duration::from_secs(2), bot.chart_metadata(
+            Kind::Track, false, vec![(track, 0)], &[("Chart Mapping Write Test", &title, None)], &[None],
+            tokio::time::Instant::now() + COVER_BUDGET,
+        )).await;
+        blocker.rollback().await?;
+        let metadata = metadata?;
+        assert!(!metadata.incomplete);
+        assert_eq!(metadata.found[0]["recording_mbid"], recording);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while db.track_facts(&[track]).await?[&track].mbid.as_deref() != Some(recording) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            anyhow::Ok(())
+        }).await??;
+        assert_eq!(server.await?.len(), 2);
+        Ok(())
     }
 
     #[tokio::test]

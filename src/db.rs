@@ -496,7 +496,8 @@ impl Db {
 
     pub async fn begin_import(&self, user_id: i32) -> Result<Tx<'static>> {
         let mut tx = self.0.begin().await?;
-        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(user_id).fetch_one(&mut *tx).await?;
+        // Membership writes only need a key-share lock. Import never changes the user key.
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE").bind(user_id).fetch_one(&mut *tx).await?;
         clear_listening_data(&mut tx, user_id).await?;
         Ok(tx)
     }
@@ -1043,6 +1044,25 @@ mod tests {
         let albums_left: i64 = sqlx::query_scalar("SELECT count(*) FROM user_albums WHERE user_id = $1").bind(a).fetch_one(&db.0).await?;
         assert_eq!(albums_left, 0);
         db.delete_user(b).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn membership_write_finishes_during_an_import() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let discord_id = 108;
+        let id = db.upsert_user(discord_id, "membership-import-test", "token").await?;
+        let import = db.begin_import(id).await?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2),
+            db.add_members(108, &[(discord_id, "Display name".into())]),
+        ).await;
+        import.rollback().await?;
+        let is_member = db.is_member(108, id).await?;
+        db.delete_user(id).await?;
+        result??;
+        assert!(is_member);
         Ok(())
     }
 

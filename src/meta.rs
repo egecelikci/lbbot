@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     bot::{Bot, CachedPopularity, cache_put},
-    db::{Kind, TrackFacts},
+    db::{Db, Kind, TrackFacts},
     lb::{artist_key, uuid},
 };
 
@@ -41,7 +41,7 @@ impl Bot {
         for chunk in unknown.chunks(50) {
             let (ids, items): (Vec<_>, Vec<_>) = chunk.iter().copied().unzip();
             let found = lb.lookup_many(&items).await?;
-            self.save_found(&ids, &found).await?;
+            save_found(db, &ids, &found).await?;
             // A valid request with no usable match gets a retry delay, including rejected credits.
             let retry: Vec<i32> = ids.iter().zip(&found)
                 .filter(|(_, r)| uuid(&r["recording_mbid"]).is_none()).map(|(&id, _)| id).collect();
@@ -115,40 +115,12 @@ impl Bot {
         for chunk in candidates.chunks(50) {
             let items: Vec<_> = chunk.iter().map(|&(_, _, item)| item).collect();
             let found = lb.lookup_many(&items).await?;
-            self.save_found(&chunk.iter().map(|&(_, track, _)| track).collect::<Vec<_>>(), &found).await?;
+            save_found(db, &chunk.iter().map(|&(_, track, _)| track).collect::<Vec<_>>(), &found).await?;
             // Only names that still have no artist ID receive a retry delay.
             db.retry_artist_lookups_later(&chunk.iter().map(|&(artist, _, _)| artist).collect::<Vec<_>>()).await?;
         }
         // What the database kept: an id stored meanwhile (by a listen) wins over this lookup's.
         db.artist_mbids(artists).await
-    }
-
-    /// Stores what a name lookup found for `tracks` (`found` in the same order, from `Lb::lookup_many`): each
-    /// track's recording id and its artist's id, where they have none yet. Every lookup in the bot comes through
-    /// here, so the stats, charts and cards share what any of them found.
-    pub(crate) async fn save_found(&self, tracks: &[i32], found: &[Value]) -> Result<()> {
-        let db = self.db();
-        let artists = db.track_artists(tracks).await?;
-        let names = db.names(Kind::Artist, &artists.values().copied().collect::<Vec<_>>()).await?;
-        let (mut track_ids, mut recordings, mut artist_ids, mut artist_mbids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (t, r) in tracks.iter().zip(found) {
-            if let Some(m) = uuid(&r["recording_mbid"]) {
-                track_ids.push(*t);
-                recordings.push(Some(m));
-            }
-            // An entry named like a whole shared credit ("A & B" from a player without a mapping) is no single
-            // artist, so it gets no artist id; the first artist's would lend it A's popularity.
-            let credit = artist_key(r["artist_credit_name"].as_str().unwrap_or_default()).to_lowercase();
-            let shared = |a: &i32| r["artist_mbids"].as_array().is_some_and(|m| m.len() > 1) && names.get(a).is_some_and(|n| n.to_lowercase() == credit);
-            if let (Some(a), Some(m)) = (artists.get(t), uuid(&r["artist_mbids"][0]))
-                && !shared(a)
-            {
-                artist_ids.push(*a);
-                artist_mbids.push(m);
-            }
-        }
-        db.set_track_mbids(&track_ids, &recordings).await?;
-        db.set_artist_mbids(&artist_ids, &artist_mbids.iter().map(String::as_str).collect::<Vec<_>>()).await
     }
 
     /// The mapping an artist card finds its artist by: the listen's own, else a lookup by the playing track (the
@@ -245,6 +217,33 @@ impl Bot {
         }
         Ok((out, incomplete))
     }
+}
+
+/// Stores what a name lookup found for `tracks` (`found` in the same order, from `Lb::lookup_many`): each
+/// track's recording id and its artist's id, where they have none yet. Every lookup in the bot comes through
+/// here, so the stats, charts and cards share what any of them found.
+pub(crate) async fn save_found(db: &Db, tracks: &[i32], found: &[Value]) -> Result<()> {
+    let artists = db.track_artists(tracks).await?;
+    let names = db.names(Kind::Artist, &artists.values().copied().collect::<Vec<_>>()).await?;
+    let (mut track_ids, mut recordings, mut artist_ids, mut artist_mbids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (t, r) in tracks.iter().zip(found) {
+        if let Some(m) = uuid(&r["recording_mbid"]) {
+            track_ids.push(*t);
+            recordings.push(Some(m));
+        }
+        // An entry named like a whole shared credit ("A & B" from a player without a mapping) is no single
+        // artist, so it gets no artist id; the first artist's would lend it A's popularity.
+        let credit = artist_key(r["artist_credit_name"].as_str().unwrap_or_default()).to_lowercase();
+        let shared = |a: &i32| r["artist_mbids"].as_array().is_some_and(|m| m.len() > 1) && names.get(a).is_some_and(|n| n.to_lowercase() == credit);
+        if let (Some(a), Some(m)) = (artists.get(t), uuid(&r["artist_mbids"][0]))
+            && !shared(a)
+        {
+            artist_ids.push(*a);
+            artist_mbids.push(m);
+        }
+    }
+    db.set_track_mbids(&track_ids, &recordings).await?;
+    db.set_artist_mbids(&artist_ids, &artist_mbids.iter().map(String::as_str).collect::<Vec<_>>()).await
 }
 
 #[cfg(test)]
@@ -426,7 +425,7 @@ pub(crate) mod tests {
         assert_eq!(bot.stored_track_mbid(&artist, "found").await.as_deref(), Some(rec));
         assert_eq!(bot.stored_track_mbid(&artist, "Missing").await, None);
         let chart_found = "13dd61c7-0000-4000-8000-000000000003";
-        bot.save_found(&[missing, new], &[serde_json::json!({"recording_mbid": chart_found}), serde_json::Value::Null]).await?;
+        save_found(bot.db(), &[missing, new], &[serde_json::json!({"recording_mbid": chart_found}), serde_json::Value::Null]).await?;
         assert_eq!(bot.stored_track_mbid(&artist, "Missing").await.as_deref(), Some(chart_found));
         assert_eq!(bot.stored_track_mbid(&artist, "Unknown to LB").await.as_deref(), Some(new_rec), "a miss changes nothing");
 
@@ -435,7 +434,7 @@ pub(crate) mod tests {
         let duet = bot.db().intern(&[Listen { listened_at: 1.0, recording_msid: None, track_metadata: TrackMetadata { artist_name: combined.clone(), track_name: "Duet".into(), ..Default::default() } }]).await?[0].track;
         let duet_rec = "13dd61c7-0000-4000-8000-000000000004";
         let shared = serde_json::json!({"artist_credit_name": combined, "artist_mbids": [artist_mbid, "5082a11f-7203-4ff3-ae04-2a0150d3bbb6"], "recording_mbid": duet_rec});
-        bot.save_found(&[duet], &[shared]).await?;
+        save_found(bot.db(), &[duet], &[shared]).await?;
         assert_eq!(bot.stored_track_mbid(&combined, "Duet").await.as_deref(), Some(duet_rec));
         assert_eq!(bot.stored_artist_mbid(&combined).await, None);
         Ok(())
