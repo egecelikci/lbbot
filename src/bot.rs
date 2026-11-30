@@ -35,7 +35,7 @@ use twilight_util::builder::{
     embed::{EmbedAuthorBuilder, EmbedBuilder, EmbedFooterBuilder, ImageSource},
 };
 
-use crate::{card::{V2, card}, db::{Db, Kind}, ingest::Ingest};
+use crate::{card::{V2, card}, db::{Db, IdentityMatch, Kind}, ingest::Ingest};
 
 const DEFAULT_PREFIX: &str = ",";
 const SETTINGS: &str = "[listenbrainz.org/settings](https://listenbrainz.org/settings/)";
@@ -619,6 +619,13 @@ fn parse_slash(data: &CommandData) -> Option<Cmd> {
                 });
                 return parse_text(alias, &format!("{} {}", goal.unwrap_or(0), string("artist").unwrap_or_default()));
             }
+            if name == "growth" {
+                let year = data.options.iter().find_map(|o| match (o.name.as_str(), &o.value) {
+                    ("year", CommandOptionValue::Integer(n)) => Some(*n),
+                    _ => None,
+                });
+                return parse_text(alias, &format!("{} {}", year.unwrap_or(0), string("artist").unwrap_or_default()));
+            }
             // Rebuilt as the text command's words; taste reads a leading mention.
             let mut words: Vec<String> = Vec::new();
             for o in &data.options {
@@ -951,7 +958,7 @@ impl Bot {
         let client = self.http.interaction(self.app_id);
         match &i.data {
             Some(InteractionData::ApplicationCommand(data)) if i.kind == InteractionType::ApplicationCommandAutocomplete => {
-                return self.autocomplete(i, data).await;
+                return self.autocomplete(i, data, received).await;
             }
             Some(InteractionData::ApplicationCommand(data)) => {
                 let Some(cmd) = parse_slash(data) else { return Ok(()) };
@@ -1237,12 +1244,12 @@ impl Bot {
                 }
                 let Some((t, playing, mapping)) = now? else { return Ok(reply("No listens yet.")) };
                 let plays = async {
-                    Ok::<_, anyhow::Error>(match self.db().find(Kind::Artist, &t.artist_name, None).await? {
-                        Some((id, _)) => self.db().plays(Kind::Artist, id, user.id, false).await?,
-                        None => 0,
+                    Ok::<_, anyhow::Error>(match self.db().find_mapped(Kind::Artist, &t.artist_name, None, &mapping).await? {
+                        IdentityMatch::Found(id, _) => Some(self.db().plays(Kind::Artist, id, user.id, false).await?),
+                        IdentityMatch::Missing | IdentityMatch::Unresolved => None,
                     })
                 };
-                let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping);
+                let art = self.art(Kind::Track, &t.artist_name, Some(&t.track_name), t.release_name.as_deref(), mapping.clone());
                 let (artist_plays, art) = tokio::join!(plays, art);
                 let artist_plays = artist_plays?;
                 let track = match &art.url {
@@ -1258,7 +1265,7 @@ impl Bot {
                     .color(COLOR)
                     .author(EmbedAuthorBuilder::new(author).url(crate::lb::profile_url(&user.lb_name)))
                     .description(desc)
-                    .footer(EmbedFooterBuilder::new(format!("{artist_plays} artist plays")));
+                    .footer(EmbedFooterBuilder::new(artist_plays.map_or_else(|| "Artist plays unavailable: no unambiguous identity".into(), |plays| format!("{plays} artist plays"))));
                 Ok(with_art(embed, art))
             }
             Cmd::Wk { kind, global, query } => {
@@ -1276,12 +1283,16 @@ impl Bot {
                 if let Err(e) = self.ingest.refresh_for_command(&user).await {
                     tracing::warn!(error = ?e, "update during wk failed");
                 }
-                let Some((id, title)) = self.db().find(kind, &artist, name.as_deref()).await? else {
-                    let mut text = format!("No one on the bot has listened to **{}**.", escape(&name.unwrap_or(artist)));
-                    if let Some(note) = indexing_note {
-                        text = format!("{text} {note}");
+                let (id, title) = match self.db().find_mapped(kind, &artist, name.as_deref(), &now.1).await? {
+                    IdentityMatch::Found(id, title) => (id, title),
+                    IdentityMatch::Unresolved => return Ok(crate::hist::identity_unresolved()),
+                    IdentityMatch::Missing => {
+                        let mut text = format!("No one on the bot has listened to **{}**.", escape(&name.unwrap_or(artist)));
+                        if let Some(note) = indexing_note {
+                            text = format!("{text} {note}");
+                        }
+                        return Ok(reply(text));
                     }
-                    return Ok(reply(text));
                 };
                 let (track, album) = match kind {
                     Kind::Artist => (now.0, None),
@@ -1330,7 +1341,8 @@ impl Bot {
     /// What a command is about: the typed `Artist` or `Artist - Name`, else the playing track's artist, album or track.
     /// Also the playing track's name and mapping, for the cover (empty for a typed query). `Err` is a reply for the user.
     pub(crate) async fn subject(&self, user: &crate::db::User, kind: Kind, query: Option<String>) -> Result<Result<Subject, Embed>> {
-        Ok(Ok(match query {
+        let typed = query.is_some();
+        let subject = match query {
             Some(q) => match kind {
                 Kind::Artist => (q, None, (None, Value::Null)),
                 _ => match q.split_once(" - ") {
@@ -1352,7 +1364,18 @@ impl Bot {
                 };
                 (t.artist_name, name, (Some(t.track_name), mapping))
             }
-        }))
+        };
+        if let Some((id, _)) = self.db().find(kind, &subject.0, subject.1.as_deref()).await?
+            && self.db().ambiguous_name(kind, id).await?
+        {
+            if typed {
+                return Ok(Err(reply("That name matches multiple MusicBrainz identities. Run the command without a name while playing the one you mean.")));
+            }
+            if !matches!(self.db().find_mapped(kind, &subject.0, subject.1.as_deref(), &subject.2.1).await?, IdentityMatch::Found(..)) {
+                return Ok(Err(reply("ListenBrainz has not identified which of the matching artists or recordings this listen belongs to. Try again with a linked listen.")));
+            }
+        }
+        Ok(Ok(subject))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1857,6 +1880,55 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn mapped_current_listen_does_not_hide_unresolved_legacy_counts() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(9012, "legacy-counts-regression", "token").await?;
+        let entry = db.intern(&[crate::lb::Listen { listened_at: 100.0, recording_msid: None,
+            track_metadata: crate::lb::TrackMetadata { artist_name: "Legacy Count Artist".into(),
+                track_name: "Legacy song".into(), ..Default::default() } }]).await?[0];
+        db.store(id, vec![entry; 10], true).await?;
+        let artist = db.find(Kind::Artist, "Legacy Count Artist", None).await?.unwrap().0;
+        assert_eq!(db.plays(Kind::Artist, artist, id, false).await?, 10);
+        assert_eq!(db.find_mapped(Kind::Artist, "No Such Legacy Artist", None, &Value::Null).await?, IdentityMatch::Missing);
+        const NOW: &str = r#"{"payload":{"listens":[{"track_metadata":{
+            "artist_name":"Legacy Count Artist","track_name":"Legacy song",
+            "mbid_mapping":{"artist_mbids":["5da64f24-f9a1-4800-aaee-000000000112"]}
+        }}]}}"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 10, NOW)]).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let user = db.user(id).await?;
+        let ctx = Ctx { received: Instant::now(), discord_id: 9012, guild: None, name: "Legacy".into() };
+        let out = bot.run_embed(&ctx, user, Cmd::Wk { kind: Kind::Artist, global: true, query: None }).await?;
+        let text = out.description.unwrap();
+        assert!(text.contains("cannot be verified"), "{text}");
+        assert!(!text.contains("No one"), "{text}");
+        assert_eq!(server.await?.len(), 1);
+        db.delete_user(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn artistpace_prefers_the_complete_numeric_artist_name() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(409, "numeric-artist-pace", "token").await?;
+        let listens = [crate::lb::Listen { listened_at: (crate::hist::now() - 100) as f64, recording_msid: None,
+            track_metadata: crate::lb::TrackMetadata { artist_name: "50 Cent".into(), track_name: "Pace probe".into(), ..Default::default() } }];
+        db.store(id, db.intern(&listens).await?, true).await?;
+        let user = db.user(id).await?;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        let ctx = Ctx { received: std::time::Instant::now(), discord_id: 409, guild: None, name: "Test".into() };
+        for arg in ["50 Cent", "0 50 Cent", "1000 50 Cent"] {
+            let out = bot.hist(&ctx, &user, Hc::ArtistPace, Kind::Artist, arg).await?;
+            assert_eq!(out.embed.title.as_deref(), Some("Your pace for 50 Cent"));
+        }
+        db.delete_user(id).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn art_timeout_uses_the_known_cover_and_track_link() -> Result<()> {
@@ -2315,6 +2387,7 @@ mod tests {
         assert_eq!(hist(data("artistpace", vec![("artist", s("50 Cent"))])), "0 50 Cent");
         assert_eq!(hist(data("artistpace", vec![("goal", CommandOptionValue::Integer(500))])), "500 ");
         assert_eq!(hist(data("growth", vec![("artist", s("Radiohead")), ("year", CommandOptionValue::Integer(2025))])), "2025 Radiohead");
+        assert_eq!(hist(data("growth", vec![("artist", s("2002"))])), "0 2002");
         assert_eq!(hist(data("discoveries", vec![("time-period", s("year")), ("type", s("album"))])), "year album");
         assert_eq!(hist(data("taste", vec![("user", CommandOptionValue::User(Id::new(5))), ("time-period", s("all"))])), "<@5> all");
         assert_eq!(parse_slash(&data("lastlistened", vec![("type", s("artist")), ("query", s("Björk"))])),

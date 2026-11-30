@@ -93,16 +93,21 @@ fn milestones(total: i64) -> Vec<i64> {
 }
 
 impl Bot {
-    pub(crate) async fn autocomplete(&self, i: &Interaction, data: &CommandData) -> Result<()> {
-        let choices = self.choices(i, data).await.unwrap_or_else(|e| {
-            tracing::warn!(error = ?e, "autocomplete failed");
-            Vec::new()
-        });
+    pub(crate) async fn autocomplete(&self, i: &Interaction, data: &CommandData, received: Instant) -> Result<()> {
+        // Autocomplete cannot be deferred; leave time for Discord's HTTP response.
+        let deadline = tokio::time::Instant::from_std(received + Duration::from_secs(2));
+        let choices = match tokio::time::timeout_at(deadline, self.choices(i, data)).await {
+            Ok(Ok(choices)) => choices,
+            Ok(Err(e)) => {
+                tracing::warn!(error = ?e, "autocomplete failed");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        };
         let resp = InteractionResponse {
             kind: InteractionResponseType::ApplicationCommandAutocompleteResult,
             data: Some(InteractionResponseData { choices: Some(choices), ..Default::default() }),
         };
-        // Expected when the first list took over Discord's 3 s; the cache is filled for the next keystroke.
         if let Err(e) = self.http.interaction(self.app_id).create_response(i.id, &i.token, &resp).await {
             tracing::debug!(error = ?e, "autocomplete answer not delivered");
         }
@@ -187,6 +192,31 @@ impl Bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn autocomplete_answers_before_deadline_when_database_is_busy() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let mut held = Vec::new();
+        for _ in 0..8 { held.push(db.0.acquire().await?); }
+        let (addr, server) = crate::lb::tests::fake_lb(&[(204, 10, "")]).await;
+        let mut bot = crate::meta::tests::bot(db, crate::lb::Lb::new(String::new()));
+        bot.http = Arc::new(twilight_http::Client::builder().proxy(addr.to_string(), true).build());
+        let interaction: Interaction = serde_json::from_value(serde_json::json!({
+            "id": "1", "application_id": "1", "type": 4, "token": "fixture",
+            "attachment_size_limit": 0, "authorizing_integration_owners": {}, "entitlements": [],
+            "data": {"id": "3", "name": "wk", "type": 1,
+                "options": [{"name": "query", "type": 3, "value": "test", "focused": true}]},
+            "user": {"id": "4", "username": "tester", "discriminator": "0"}
+        }))?;
+        let Some(twilight_model::application::interaction::InteractionData::ApplicationCommand(data)) = &interaction.data else { panic!("command data") };
+        // Most of the response budget has already elapsed before this handler starts.
+        tokio::time::timeout(Duration::from_millis(900), bot.autocomplete(&interaction, data, Instant::now() - Duration::from_millis(1900))).await??;
+        drop(held);
+        assert!(server.await?[0].1.contains("interactions/1/fixture/callback"));
+        Ok(())
+    }
 
     #[test]
     fn suggestion_lists() {

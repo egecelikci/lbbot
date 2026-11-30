@@ -23,7 +23,7 @@ pub fn top_pairs(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>) -> Hash
     let mut counts: HashMap<(i32, i32, i32), u32> = HashMap::new();
     for e in entries {
         if let Some(k) = key(e) {
-            *counts.entry((k, e.track, e.album)).or_default() += 1;
+            *counts.entry((k, e.recording_key(), e.album)).or_default() += 1;
         }
     }
     let mut best: HashMap<i32, (u32, i32, i32)> = HashMap::new();
@@ -229,13 +229,18 @@ pub fn binges(entries: &[Entry], key: impl Fn(&Entry) -> Option<i32>, day: impl 
 
 /// Artists with at least `min` plays, at least `share` of them one track: (artist, track, track plays, artist
 /// plays), most played first.
-pub fn one_track_artists(entries: &[Entry], artist_of: impl Fn(i32) -> Option<i32>, min: u32, share: f64) -> Vec<(i32, i32, u32, u32)> {
+pub fn one_track_artists(entries: &[Entry], artist_of: impl Fn(&Entry) -> Option<i32>, track_of: impl Fn(&Entry) -> Option<i32>, min: u32, share: f64) -> Vec<(i32, i32, u32, u32)> {
     let mut artists: HashMap<i32, (u32, i32, u32)> = HashMap::new();
-    // `top` is sorted by plays, so each artist's first track is its most played.
-    for (track, n) in top(entries, |e| Some(e.track)) {
-        let Some(a) = artist_of(track) else { continue };
-        let row = artists.entry(a).or_insert((0, track, n));
+    let mut tracks = HashMap::<(i32, i32), u32>::new();
+    for entry in entries {
+        if let (Some(artist), Some(track)) = (artist_of(entry), track_of(entry)) {
+            *tracks.entry((artist, track)).or_default() += 1;
+        }
+    }
+    for ((artist, track), n) in tracks {
+        let row = artists.entry(artist).or_insert((0, track, 0));
         row.0 += n;
+        if n > row.2 || (n == row.2 && track < row.1) { row.1 = track; row.2 = n; }
     }
     let mut v: Vec<_> = artists
         .into_iter()
@@ -440,7 +445,7 @@ mod tests {
         assert_eq!(binges(&h, key, |t| t.div_euclid(DAY)), [(2, 1, 3), (1, 0, 2)]);
         let artist_of = |t: i32| Some(if t == 1 { 100 } else { 200 });
         let h = [e(0, 1), e(1, 1), e(2, 1), e(3, 1), e(4, 2)];
-        assert_eq!(one_track_artists(&h, artist_of, 2, 0.8), [(100, 1, 4, 4)]);
+        assert_eq!(one_track_artists(&h, |e| artist_of(e.track), key, 2, 0.8), [(100, 1, 4, 4)]);
 
         // 1970-01-05 was a Monday; 13:00 UTC is 16:00 three hours ahead.
         let grid = clock(&[e(day(4) + 13 * 3600, 1)], |t| t + 3 * 3600);

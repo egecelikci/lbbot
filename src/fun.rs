@@ -29,8 +29,8 @@ fn footer(e: EmbedBuilder, text: impl Into<String>) -> EmbedBuilder {
 fn year_and_artist(arg: &str, this: i64) -> (Option<i64>, &str) {
     let arg = arg.trim();
     let (first, rest) = arg.split_once(' ').unwrap_or((arg, ""));
-    match first.parse::<i64>().ok().filter(|y| (1970..=this).contains(y)) {
-        Some(y) => (Some(y), rest.trim()),
+    match first.parse::<i64>().ok().filter(|y| *y == 0 || (1970..=this).contains(y)) {
+        Some(y) => ((y != 0).then_some(y), rest.trim()),
         None => (None, arg),
     }
 }
@@ -95,7 +95,7 @@ impl Bot {
         let mut sections = Vec::new();
         for (year, d) in stats::same_days(today, first_year) {
             let slice = h.day(d);
-            let Some(&(track, plays)) = stats::top(slice, |e| Some(e.track)).first() else { continue };
+            let Some(&(track, plays)) = stats::top(slice, h.key(Kind::Track)).first() else { continue };
             let (start, end) = (h.tz.start(d), h.tz.start(d + 1));
             let new: Vec<i32> = stats::top(slice, h.key(Kind::Artist))
                 .into_iter()
@@ -200,12 +200,12 @@ impl Bot {
 
     /// The days you played one song the most, and artists you know for one song.
     pub(crate) async fn obsessions(&self, h: &Hist) -> Result<EmbedBuilder> {
-        let days_ = stats::binges(&h.entries, |e| Some(e.track), |t| h.tz.day(t));
+        let days_ = stats::binges(&h.entries, h.key(Kind::Track), |t| h.tz.day(t));
         let days_: Vec<_> = days_.into_iter().filter(|r| r.2 >= 3).take(10).collect();
         let names = self.names_of(Kind::Track, days_.iter().map(|r| r.0)).await?;
         let lines = days_.iter().map(|(t, d, n)| format!("**{}**: {n} plays on {}", names[t], day_label(*d)));
         let mut desc = format!("**Biggest days with one song**\n{}", numbered(lines));
-        let one = stats::one_track_artists(&h.entries, |t| h.artist.get(&t).copied(), 20, 0.8);
+        let one = stats::one_track_artists(&h.entries, h.key(Kind::Artist), h.key(Kind::Track), 20, 0.8);
         let one = &one[..one.len().min(8)];
         if !one.is_empty() {
             let artists = self.names_of(Kind::Artist, one.iter().map(|r| r.0)).await?;
@@ -456,6 +456,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slash_growth_preserves_numeric_artist() {
+        assert_eq!(year_and_artist("0 2002", 2026), (None, "2002"));
+        assert_eq!(year_and_artist("2025 2002", 2026), (Some(2025), "2002"));
+    }
+
+    #[test]
     fn hidden_merges_aliases_before_ranking_and_the_cutoff() {
         let mut counts: Vec<_> = (1..=200).map(|id| (id, 40)).collect();
         counts.extend([(201, 30), (202, 25)]);
@@ -488,7 +494,7 @@ mod tests {
         let entries: Vec<_> = rows.iter().copied().enumerate()
             .flat_map(|(i, entry)| std::iter::repeat_n(entry, if i < 200 { 2 } else { 1 }))
             .collect();
-        let history = Hist { listens: entries.len() as i32, entries, artist: HashMap::new(), tz: crate::tz::Tz::new(None) };
+        let history = Hist { listens: entries.len() as i32, entries, artist: HashMap::new(), artist_keys: HashMap::new(), recording_keys: HashMap::new(), tz: crate::tz::Tz::new(None) };
         let response: &'static str = serde_json::json!((0..200).map(|i| serde_json::json!({
             "recording_mbid": recording(i), "total_listen_count": if i == 1 { 1 } else { 10 }, "total_user_count": 1
         })).collect::<Vec<_>>()).to_string().leak();

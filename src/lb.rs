@@ -1007,8 +1007,7 @@ impl From<&Value> for RecordingFacts {
     fn from(v: &Value) -> Self {
         let rec = &v["recording"];
         let length_ms = rec["length"].as_i64().filter(|l| (1..=86_400_000).contains(l)).unwrap_or(0) as i32;
-        let year = v["release"]["year"].as_i64().filter(|y| (1000..=9999).contains(y)).map_or(0, |y| y as i32 * 10_000);
-        Self { length_ms, released: rec["first_release_date"].as_str().and_then(date_number).unwrap_or(year) }
+        Self { length_ms, released: rec["first_release_date"].as_str().and_then(date_number).unwrap_or(0) }
     }
 }
 
@@ -1439,7 +1438,7 @@ pub(crate) mod tests {
         let f = super::RecordingFacts::from(&serde_json::json!({"recording": {"length": 373_133, "first_release_date": "1994-08-22"}, "release": {"year": 1997}}));
         assert_eq!(f, super::RecordingFacts { length_ms: 373_133, released: 19_940_822 });
         let f = super::RecordingFacts::from(&serde_json::json!({"recording": {}, "release": {"year": 1997}}));
-        assert_eq!(f, super::RecordingFacts { length_ms: 0, released: 19_970_000 });
+        assert_eq!(f, super::RecordingFacts { length_ms: 0, released: 0 });
     }
 
     /// A lookup result is only kept when it is credited to our artist: the whole name, or the first of several
@@ -1489,7 +1488,7 @@ pub(crate) mod tests {
         assert_eq!(pop, std::collections::HashMap::from([("aa".to_owned(), (10, 1000))]));
         let facts = lb.recording_facts(&["aa", "bb"]).await.unwrap();
         assert_eq!(facts.len(), 1);
-        assert_eq!(facts["aa"], super::RecordingFacts { length_ms: 1000, released: 20_010_000 });
+        assert_eq!(facts["aa"], super::RecordingFacts { length_ms: 1000, released: 0 });
         let paths: Vec<String> = server.await.unwrap().into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, ["/1/popularity/recording", "/1/metadata/recording/"]);
     }

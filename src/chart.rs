@@ -461,6 +461,9 @@ impl Bot {
             return Ok(with_edit(reply(why)));
         }
         let Some(me) = self.registered(ctx).await? else { return Ok(login_first()) };
+        if let Some(artist) = c.artist && self.db().ambiguous_name(Kind::Artist, artist).await? {
+            return Ok(with_edit(reply("That name belongs to multiple MusicBrainz artists. Remove the artist filter to show them separately.")));
+        }
         let Ok(_slot) = self.chart_slots.try_acquire() else {
             return Ok(with_edit(reply("The bot is drawing other charts. Try again in a bit.")));
         };
@@ -497,7 +500,7 @@ impl Bot {
         });
         let from = c.days.map_or(i64::MIN, |d| now() - d * DAY);
         let needed = (c.cols * c.rows) as usize;
-        let (h, ranked, best, track_names, album_names, artist_names, facts) = loop {
+        let (h, ranked, best, track_names, album_names, artist_names, artist_mbids, facts) = loop {
             let h = if let Some(guild) = target_guild {
                 match self.load_member(guild, &user, from).await? {
                     Ok(history) => history,
@@ -521,9 +524,11 @@ impl Bot {
             let albums: Vec<i32> = ranked.iter().map(|(k, _)| best[k].1).filter(|a| *a != 0).collect();
             let artist_ids: Vec<_> = ranked.iter().map(|r| r.0).collect();
             let names = async {
-                if c.kind == Kind::Artist { self.db().names(Kind::Artist, &artist_ids).await } else { Ok(HashMap::new()) }
+                if c.kind == Kind::Artist {
+                    tokio::try_join!(self.db().names(Kind::Artist, &artist_ids), self.db().artist_mbids(&artist_ids))
+                } else { Ok((HashMap::new(), HashMap::new())) }
             };
-            let (track_names, album_names, artist_names, facts) = tokio::try_join!(
+            let (track_names, album_names, (artist_names, artist_mbids), facts) = tokio::try_join!(
                 self.db().name_parts(Kind::Track, &tracks), self.db().name_parts(Kind::Album, &albums), names,
                 self.db().track_facts(&tracks),
             )?;
@@ -541,7 +546,7 @@ impl Bot {
             if refresh.is_some() {
                 note = Some("Using saved history. Recent listens may be missing.");
             }
-            break (h, ranked, best, track_names, album_names, artist_names, facts);
+            break (h, ranked, best, track_names, album_names, artist_names, artist_mbids, facts);
         };
         let names = |k: &i32| {
             let (track, album) = best[k];
@@ -554,7 +559,9 @@ impl Bot {
         for chunk in ranked.chunks(50) {
             let keys: Vec<_> = chunk.iter().map(|(k, _)| best[k]).collect();
             let items: Vec<_> = chunk.iter().map(|(k, _)| names(k)).collect();
-            let known: Vec<_> = keys.iter().map(|(track, _)| facts.get(track).and_then(|f| f.mbid.as_deref())).collect();
+            let known: Vec<_> = keys.iter().zip(chunk).map(|((track, _), (artist, _))| {
+                (facts.get(track).and_then(|f| f.mbid.as_deref()), artist_mbids.get(artist).map(String::as_str))
+            }).collect();
             metadata_requests.push(async move {
                 let metadata = self.chart_metadata(c.kind, c.filtered(), keys, &items, &known, deadline).await;
                 (chunk, metadata)
@@ -585,10 +592,15 @@ impl Bot {
                     Kind::Album => album_names.get(&k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
                     Kind::Track => track_names.get(&k).map(|(a, n)| vec![a.clone(), n.clone()]).unwrap_or_default(),
                 };
-                let fetch_photo = c.kind == Kind::Artist && photo_fetches > 0
-                    && cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", mapping).0).is_none();
+                // A known recording must not send its artist back through a name search.
+                let known_recording = facts.get(&best[&k].0).and_then(|f| f.mbid.as_ref());
+                let artist_mapping = (c.kind == Kind::Artist && (artist_mbids.contains_key(&k) || known_recording.is_none())).then(|| {
+                    chart_artist_mapping(mapping.clone(), artist_mbids.get(&k).map(String::as_str))
+                });
+                let fetch_photo = photo_fetches > 0 && artist_mapping.as_ref().is_some_and(|mapping| {
+                    cache_get(&self.art_cache.lock().unwrap(), &art_keys(Kind::Artist, artist, "", mapping).0).is_none()
+                });
                 photo_fetches -= usize::from(fetch_photo);
-                let artist_mapping = (c.kind == Kind::Artist).then(|| mapping.clone());
                 let photo = async move {
                     let mapping = artist_mapping?;
                     if !fetch_photo {
@@ -685,7 +697,15 @@ impl Bot {
     }
 }
 
-type ChartMetadataKey = (Kind, bool, Vec<(i32, i32)>, Vec<Option<String>>);
+fn chart_artist_mapping(mut mapping: Value, artist_mbid: Option<&str>) -> Value {
+    if let Some(id) = artist_mbid {
+        if !mapping.is_object() { mapping = serde_json::json!({}); }
+        mapping["artist_mbids"] = serde_json::json!([id]);
+    }
+    mapping
+}
+
+type ChartMetadataKey = (Kind, bool, Vec<(i32, i32)>, Vec<(Option<String>, Option<String>)>);
 
 #[derive(Default)]
 pub(crate) struct ChartCache {
@@ -703,20 +723,28 @@ struct ChartMetadata {
 impl Bot {
     async fn chart_metadata(
         &self, kind: Kind, filtered: bool, keys: Vec<(i32, i32)>, items: &[(&str, &str, Option<&str>)],
-        known: &[Option<&str>], deadline: tokio::time::Instant,
+        known: &[(Option<&str>, Option<&str>)], deadline: tokio::time::Instant,
     ) -> Arc<ChartMetadata> {
-        let key = (kind, filtered, keys, known.iter().map(|id| id.map(str::to_owned)).collect());
+        let key = (kind, filtered, keys, known.iter().map(|(recording, artist)| (recording.map(str::to_owned), artist.map(str::to_owned))).collect());
         if let Some((_, metadata)) = self.chart_cache.metadata.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < METADATA_TTL) {
             return metadata.clone();
         }
         let lb = &self.ingest.lb;
-        // For tracks, a recording ID already identifies the desired release metadata.
+        // For artists and tracks, a known recording is authoritative.
         // Album lookups still include the album name to distinguish compilations and editions.
-        let lookup: Vec<_> = items.iter().zip(known).map(|(&item, id)| {
-            if kind == Kind::Track && id.is_some() { ("", "", None) } else { item }
+        let lookup: Vec<_> = items.iter().zip(known).map(|(&item, &(id, _))| {
+            if kind != Kind::Album && id.is_some() { ("", "", None) } else { item }
         }).collect();
         let (mut found, mut incomplete) = chart_request(deadline, lb.lookup_many(&lookup)).await;
         found.resize(items.len(), Value::Null);
+        for (mapping, &(recording, artist)) in found.iter_mut().zip(known) {
+            let wrong_recording = kind != Kind::Album && recording.is_some_and(|id| {
+                mapping["recording_mbid"].as_str().is_some_and(|found| !found.eq_ignore_ascii_case(id))
+            });
+            if wrong_recording || !crate::meta::matches_artist(mapping, artist) {
+                *mapping = Value::Null;
+            }
+        }
         if found.iter().any(|r| r["recording_mbid"].is_string() || r["artist_mbids"][0].is_string()) {
             let tracks: Vec<_> = key.2.iter().map(|&(track, _)| track).collect();
             let db = self.db().clone();
@@ -729,14 +757,14 @@ impl Bot {
             });
         }
         let mut recordings: Vec<_> = found.iter().zip(known)
-            .filter_map(|(mapping, &id)| mapping["recording_mbid"].as_str().or(id))
+            .filter_map(|(mapping, &(id, _))| mapping["recording_mbid"].as_str().or(id))
             .collect();
         recordings.sort_unstable();
         recordings.dedup();
         let (releases, failed) = chart_request(deadline, lb.recording_releases(&recordings)).await;
         incomplete |= failed;
         if kind == Kind::Track {
-            let fallback: Vec<_> = items.iter().zip(known).map(|(&item, id)| {
+            let fallback: Vec<_> = items.iter().zip(known).map(|(&item, &(id, _))| {
                 let missing = id.is_some_and(|id| {
                     let release = releases.get(id).unwrap_or(&Value::Null);
                     !has_cover_id(release)
@@ -746,14 +774,16 @@ impl Bot {
             if fallback.iter().any(|(artist, _, _)| !artist.is_empty()) {
                 let (fallback, failed) = chart_request(deadline, lb.lookup_many(&fallback)).await;
                 incomplete |= failed;
-                for ((mapping, candidate), &id) in found.iter_mut().zip(fallback).zip(known) {
-                    if candidate["recording_mbid"].as_str().is_some_and(|recording| Some(recording) == id) {
+                for ((mapping, candidate), &(id, artist)) in found.iter_mut().zip(fallback).zip(known) {
+                    if crate::meta::matches_artist(&candidate, artist)
+                        && candidate["recording_mbid"].as_str().is_some_and(|recording| Some(recording) == id)
+                    {
                         *mapping = candidate;
                     }
                 }
             }
         }
-        for (mapping, &id) in found.iter_mut().zip(known) {
+        for (mapping, &(id, _)) in found.iter_mut().zip(known) {
             if mapping["recording_mbid"].as_str().is_none() && let Some(id) = id {
                 if mapping.is_null() {
                     *mapping = serde_json::json!({});
@@ -1357,6 +1387,84 @@ mod tests {
     }
 
 
+    #[tokio::test]
+    async fn known_artist_rejects_namesake_recordings_before_display_and_storage() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        const ARTIST_A: &str = "5da64f24-f9a1-4800-aaee-000000000211";
+        const ARTIST_B: &str = "5da64f24-f9a1-4800-aaee-000000000212";
+        const RECORDING_A: &str = "5da64f24-f9a1-4800-aaee-000000000213";
+        const RECORDING_B: &str = "5da64f24-f9a1-4800-aaee-000000000214";
+        let entry = db.intern(&[crate::lb::Listen { listened_at: 100.0, recording_msid: None,
+            track_metadata: crate::lb::TrackMetadata { artist_name: "Chart Artist Rejection".into(),
+                track_name: "Shared Title".into(), artist_mbid: Some(ARTIST_B.into()), ..Default::default() } }]).await?[0];
+        sqlx::query("UPDATE tracks SET mbid = NULL, released = NULL, facts_retry_after = NULL WHERE id = $1")
+            .bind(entry.track).execute(&db.0).await?;
+        let wrong = serde_json::json!({"index":0,"artist_credit_name":"Chart Artist Rejection",
+            "artist_mbids":[ARTIST_A],"recording_mbid":RECORDING_A});
+        let lookup = serde_json::json!([wrong]).to_string();
+        let releases = serde_json::json!({RECORDING_A:{"release":{"name":"A's album",
+            "caa_release_mbid":ARTIST_A,"caa_id":42}}}).to_string();
+        let lookup: &'static str = Box::leak(lookup.into_boxed_str());
+        let releases: &'static str = Box::leak(releases.into_boxed_str());
+        let responses = Box::leak(vec![(200, 10, lookup), (200, 10, releases), (200, 10, lookup)].into_boxed_slice());
+        let (addr, server) = crate::lb::tests::fake_lb(responses).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let items = [("Chart Artist Rejection", "Shared Title", None)];
+        let deadline = tokio::time::Instant::now() + COVER_BUDGET;
+        // A later known artist must not reuse an earlier unverified name match from the cache.
+        let unverified = bot.chart_metadata(Kind::Artist, false, vec![(entry.track,0)], &items, &[(None,None)], deadline).await;
+        assert_eq!(unverified.found[0]["recording_mbid"], RECORDING_A);
+        let verified = bot.chart_metadata(Kind::Artist, false, vec![(entry.track,0)], &items, &[(None,Some(ARTIST_B))], deadline).await;
+        assert!(!verified.incomplete);
+        assert!(verified.found[0].is_null());
+        assert!(verified.releases.is_empty());
+        let (_, covers) = chart_covers(Kind::Artist, None, &verified.found[0], &Value::Null, &verified.groups);
+        assert!(covers.iter().all(Option::is_none));
+        let photo = chart_artist_mapping(verified.found[0].clone(), Some(ARTIST_B));
+        assert_eq!(photo["artist_mbids"][0], ARTIST_B);
+        assert!(photo["recording_mbid"].is_null());
+        // Other metadata callers must also be unable to persist this conflicting result.
+        crate::meta::save_found(&db, &[entry.track], &[wrong]).await?;
+        assert!(db.track_facts(&[entry.track]).await?[&entry.track].mbid.is_none());
+        let right = serde_json::json!({"recording_mbid":RECORDING_B,"artist_mbids":[ARTIST_B.to_ascii_uppercase()]});
+        crate::meta::save_found(&db, &[entry.track], &[right]).await?;
+        assert_eq!(db.track_facts(&[entry.track]).await?[&entry.track].mbid.as_deref(), Some(RECORDING_B));
+        let seen = server.await?;
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].1.starts_with("/1/metadata/lookup/"), "new artist identity must invalidate the unverified cache entry");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn artist_chart_keeps_known_recordings_and_artist_photo_ids() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+        let db = crate::db::Db(pool, Arc::new(crate::crypto::test_crypto()));
+        const A: &str = "5da64f24-f9a1-4800-aaee-000000000113";
+        const B: &str = "5da64f24-f9a1-4800-aaee-000000000114";
+        const RELEASES: &str = r#"{
+            "5da64f24-f9a1-4800-aaee-000000000113":{"release":{"name":"A's album"}},
+            "5da64f24-f9a1-4800-aaee-000000000114":{"release":{"name":"B's album"}}
+        }"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 10, RELEASES)]).await;
+        let bot = crate::meta::tests::bot(db, crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let metadata = bot.chart_metadata(Kind::Artist, false, vec![(1,0),(2,0)],
+            &[("Same Artist","Same Song",None),("Same Artist","Same Song",None)],
+            &[(Some(A), None),(Some(B), None)], tokio::time::Instant::now()+Duration::from_secs(3)).await;
+        assert!(!metadata.incomplete);
+        assert_eq!(metadata.found[0]["recording_mbid"], A);
+        assert_eq!(metadata.found[1]["recording_mbid"], B);
+        assert_eq!(metadata.releases[B]["name"], "B's album");
+        let photo = chart_artist_mapping(serde_json::json!({"artist_mbids":[A]}), Some(B));
+        assert_eq!(photo["artist_mbids"][0], B);
+        let seen = server.await?;
+        assert_eq!(seen.len(), 1, "known recordings must not trigger a name lookup");
+        assert!(seen[0].1.starts_with("/1/metadata/recording/"));
+        Ok(())
+    }
+
     #[test]
     fn recording_release_ids_supply_cover_fallbacks_for_the_matching_album() {
         let album = "Album";
@@ -1404,7 +1512,7 @@ mod tests {
         let mut blocker = db.0.begin().await?;
         sqlx::query("SELECT id FROM tracks WHERE id = $1 FOR UPDATE").bind(track).fetch_one(&mut *blocker).await?;
         let metadata = tokio::time::timeout(Duration::from_secs(2), bot.chart_metadata(
-            Kind::Track, false, vec![(track, 0)], &[("Chart Mapping Write Test", &title, None)], &[None],
+            Kind::Track, false, vec![(track, 0)], &[("Chart Mapping Write Test", &title, None)], &[(None, None)],
             tokio::time::Instant::now() + COVER_BUDGET,
         )).await;
         blocker.rollback().await?;
@@ -1454,13 +1562,13 @@ mod tests {
             anyhow::Ok(())
         });
         let cached_miss = bot.chart_metadata(
-            Kind::Track, false, vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[None],
+            Kind::Track, false, vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[(None, None)],
             tokio::time::Instant::now() + COVER_BUDGET,
         ).await;
         assert!(!cached_miss.incomplete);
         assert!(cached_miss.found[0]["recording_mbid"].is_null());
         let metadata = bot.chart_metadata(
-            Kind::Track, false, vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[Some(id)],
+            Kind::Track, false, vec![(1, 0)], &[("Example Artist", "Example Track", None)], &[(Some(id), None)],
             tokio::time::Instant::now() + COVER_BUDGET,
         ).await;
         assert!(!metadata.incomplete);
