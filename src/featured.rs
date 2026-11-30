@@ -32,6 +32,17 @@ struct State {
     current: Option<String>,
 }
 
+impl State {
+    async fn restore(&mut self, db: &crate::db::Db, avatar: Option<&twilight_model::util::image_hash::ImageHash>) -> Result<()> {
+        if self.current.is_none() {
+            self.current = db.featured_avatar().await?
+                .filter(|(_, hash)| avatar.is_some_and(|avatar| avatar.to_string() == *hash))
+                .map(|(release_group, _)| release_group);
+        }
+        Ok(())
+    }
+}
+
 pub async fn run(featured: Arc<Featured>, http: Arc<Client>, ingest: Arc<Ingest>) {
     // A bot without any avatar gets one right away; otherwise restarts wait for the hour (avatar change limit).
     match async { anyhow::Ok(http.current_user().await?.model().await?) }.await {
@@ -59,14 +70,11 @@ impl Featured {
     /// back to Discord's default, so a blocked (e.g. explicit) cover never stays up. Returns the reply text.
     pub async fn block(&self, http: &Client, ingest: &Ingest) -> Result<String> {
         let mut state = self.0.lock().await;
-        let current = match state.current.clone() {
-            Some(rg) => Some(rg),
-            None => ingest.db.featured_current().await?,
-        };
-        let Some(rg) = current else {
-            http.update_current_user().avatar(None).await?;
-            return Ok("No featured album was recorded, so the avatar is back to Discord's default.".into());
-        };
+        if state.current.is_none() {
+            let me = http.current_user().await?.model().await?;
+            state.restore(&ingest.db, me.avatar.as_ref()).await?;
+        }
+        let Some(rg) = state.current.clone() else { return Ok("The current avatar has no saved album to block.".into()) };
         ingest.db.block_featured(&rg).await?;
         let why = match rotate(&mut state, http, ingest).await {
             Ok(Some(label)) => return Ok(format!("Blocked release group {rg}. New avatar: {label}.")),
@@ -78,7 +86,7 @@ impl Featured {
         };
         http.update_current_user().avatar(None).await?;
         state.current = None;
-        ingest.db.set_featured_current(None).await?;
+        ingest.db.set_featured_avatar(None).await?;
         Ok(format!("Blocked release group {rg}, but {why}; the avatar is back to Discord's default."))
     }
 }
@@ -122,15 +130,20 @@ async fn rotate(state: &mut State, http: &Client, ingest: &Ingest) -> Result<Opt
         let Some((album, data)) = pick_cover(state, &blocked, &albums, &user, |url| ingest.lb.image_data_uri(url, 8 << 20)).await else {
             continue;
         };
-        http.update_current_user().avatar(Some(&data)).await?;
+        let me = http.update_current_user().avatar(Some(&data)).await?.model().await?;
         tracing::info!(%user, mode = mode_name, album = %album.label, release_group = %album.release_group, "featured avatar changed");
         if state.recent.len() == RECENT {
             state.recent.pop_front();
         }
         state.recent.push_back(album.release_group.clone());
         state.current = Some(album.release_group.clone());
-        if let Err(error) = ingest.db.set_featured_current(Some(&album.release_group)).await {
-            tracing::warn!(?error, "couldn't save featured release group");
+        match me.avatar.as_ref().map(ToString::to_string) {
+            Some(hash) => {
+                if let Err(error) = ingest.db.set_featured_avatar(Some((&album.release_group, &hash))).await {
+                    tracing::warn!(?error, "couldn't save featured release group");
+                }
+            }
+            None => tracing::warn!("Discord returned no avatar after updating it"),
         }
         return Ok(Some(album.label.clone()));
     }
@@ -143,7 +156,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn rotate_skips_failing_cover_and_persists_chosen_release_group() -> Result<()> {
+    async fn rotate_skips_failing_cover() -> Result<()> {
         let state = State::default();
         let blocked = std::collections::HashSet::new();
         let albums = vec![
@@ -154,13 +167,27 @@ mod tests {
             if url.contains("broken") { anyhow::bail!("404") } else { Ok("data:image/png;base64,AA==".into()) }
         }).await.expect("second album succeeds");
         assert_eq!((picked.release_group.as_str(), data.as_str()), ("rg-working", "data:image/png;base64,AA=="));
+        Ok(())
+    }
 
+    #[tokio::test]
+    async fn restores_only_the_avatar_still_displayed_by_discord() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
-        db.set_featured_current(Some("rg-working")).await?;
-        assert_eq!(db.featured_current().await?.as_deref(), Some("rg-working"));
-        db.set_featured_current(None).await?;
-        assert_eq!(db.featured_current().await?, None);
+        let hash = "0123456789abcdef0123456789abcdef";
+        db.set_featured_avatar(Some(("saved-release-group", hash))).await?;
+        let avatar = hash.parse()?;
+        let mut restarted = State::default();
+        restarted.restore(&db, Some(&avatar)).await?;
+        assert_eq!(restarted.current.as_deref(), Some("saved-release-group"));
+        let mut changed = State::default();
+        changed.restore(&db, None).await?;
+        assert!(changed.current.is_none(), "a manually cleared avatar must not restore the old album");
+        let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?;
+        changed.restore(&db, Some(&other)).await?;
+        assert!(changed.current.is_none(), "a manually replaced avatar must not block the old album");
+        db.set_featured_avatar(None).await?;
         Ok(())
     }
 }

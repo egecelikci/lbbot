@@ -17,7 +17,7 @@ use twilight_util::builder::embed::ImageSource;
 
 use crate::{
     bot::{Art, Bot, COLOR, Ctx, Hc, Out, cache_get, cache_put, escape, reply},
-    db::{Kind, User},
+    db::{IdentityMatch, Kind, User},
     history::Entry,
     stats::{self, DAY},
     tz::Tz,
@@ -39,15 +39,18 @@ pub(crate) struct Hist {
     pub listens: i32,
     /// The artist of each track.
     pub artist: HashMap<i32, i32>,
+    /// Counting keys may merge unambiguous legacy names; the entries retain their exact metadata IDs.
+    pub artist_keys: HashMap<i32, i32>,
+    pub recording_keys: HashMap<i32, i32>,
     pub tz: Tz,
 }
 
 impl Hist {
     pub(crate) fn key(&self, kind: Kind) -> impl Fn(&Entry) -> Option<i32> + '_ {
         move |e| match kind {
-            Kind::Artist => self.artist.get(&e.track).copied(),
+            Kind::Artist => self.artist_identity(e).map(|id| self.artist_keys.get(&id).copied().unwrap_or(id)),
             Kind::Album => (e.album != 0).then_some(e.album),
-            Kind::Track => Some(e.track),
+            Kind::Track => Some(self.recording_keys.get(&e.recording_key()).copied().unwrap_or(e.recording_key())),
         }
     }
 
@@ -144,6 +147,10 @@ const ROSTER_PENDING: &str = "This server's member list is being refreshed. Try 
 
 pub(crate) fn roster_pending() -> Embed {
     reply(ROSTER_PENDING)
+}
+
+pub(crate) fn identity_unresolved() -> Embed {
+    reply("This artist or recording cannot yet be matched to the stored history. Its counts cannot be verified yet. Try again after updating your history.")
 }
 
 pub(crate) fn member_missing() -> Embed {
@@ -341,7 +348,9 @@ impl Bot {
                 pace_embed("Your pace", &o, total, goal, &h.entries, |_| true)
             }
             Hc::ArtistPace => {
-                let (goal, artist) = goal_and_name(arg);
+                // A full artist name wins over the optional leading goal: "50 Cent".
+                let full = if arg.trim().is_empty() { None } else { self.db().find(Kind::Artist, arg.trim(), None).await? };
+                let (goal, artist) = if full.is_some() { (None, arg.trim()) } else { goal_and_name(arg) };
                 match self.find_in(user, Kind::Artist, artist).await? {
                     Ok((name, id)) => {
                         let key = h.key(Kind::Artist);
@@ -440,6 +449,11 @@ impl Bot {
         tags
     }
 
+    #[cfg(test)]
+    pub(crate) async fn load(&self, user: &User) -> Result<Option<Hist>> {
+        self.load_window(user, i64::MIN, true).await
+    }
+
     pub(crate) async fn load_since(&self, user: &User, from: i64) -> Result<Option<Hist>> {
         self.load_window(user, from, true).await
     }
@@ -458,15 +472,21 @@ impl Bot {
     }
 
     async fn history_stats(&self, user: &User, entries: Vec<Entry>, listens: i32, need_artists: bool) -> Result<Hist> {
-        let artist = if need_artists {
+        let recordings: Vec<_> = entries.iter().filter_map(|e| (e.recording != 0).then_some(e.recording)).collect::<std::collections::HashSet<_>>().into_iter().collect();
+        let (artist, artist_keys, recording_keys) = if need_artists {
             let mut tracks: Vec<i32> = entries.iter().map(|e| e.track).collect();
             tracks.sort_unstable();
             tracks.dedup();
-            self.db().track_artists(&tracks).await?
+            let artists: Vec<_> = entries.iter().filter_map(|e| (e.artist != 0).then_some(e.artist)).collect::<std::collections::HashSet<_>>().into_iter().collect();
+            tokio::try_join!(
+                self.db().track_artists(&tracks),
+                self.db().history_identities(Kind::Artist, &artists),
+                self.db().history_identities(Kind::Track, &recordings),
+            )?
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new(), self.db().history_identities(Kind::Track, &recordings).await?)
         };
-        Ok(Hist { artist, entries, listens, tz: Tz::new(user.tz.as_deref()) })
+        Ok(Hist { artist, artist_keys, recording_keys, entries, listens, tz: Tz::new(user.tz.as_deref()) })
     }
 
     /// Escaped display names; an id without one shows as "?".
@@ -483,13 +503,14 @@ impl Bot {
     /// where Discord shows backslashes as they are). `Err` is a reply for the user.
     pub(crate) async fn find_in(&self, user: &User, kind: Kind, query: &str) -> Result<Result<(String, i32), Embed>> {
         let query = (!query.trim().is_empty()).then(|| query.trim().to_owned());
-        let (artist, name, _) = match self.subject(user, kind, query).await? {
+        let (artist, name, (_, mapping)) = match self.subject(user, kind, query).await? {
             Ok(s) => s,
             Err(e) => return Ok(Err(e)),
         };
-        Ok(match self.db().find(kind, &artist, name.as_deref()).await? {
-            Some((id, title)) => Ok((title, id)),
-            None => Err(reply(format!("You haven't listened to **{}**.", escape(&name.unwrap_or(artist))))),
+        Ok(match self.db().find_mapped(kind, &artist, name.as_deref(), &mapping).await? {
+            IdentityMatch::Found(id, title) => Ok((title, id)),
+            IdentityMatch::Unresolved => Err(identity_unresolved()),
+            IdentityMatch::Missing => Err(reply(format!("You haven't listened to **{}**.", escape(&name.unwrap_or(artist))))),
         })
     }
 
@@ -537,7 +558,7 @@ impl Bot {
         }
         let slice = stats::range(&h.entries, h.tz.start(shown[shown.len() - 1]), h.tz.start(shown[0] + 1));
         let plays: usize = shown.iter().map(|d| h.day(*d).len()).sum();
-        let tracks = stats::top(slice, |e| Some(e.track)).len();
+        let tracks = stats::top(slice, h.key(Kind::Track)).len();
         let footer = format!(
             "{}/{pages} · {tracks} different tracks · {plays} plays · {:.1} avg\n{}",
             page + 1,
@@ -673,7 +694,7 @@ impl Bot {
 
     async fn receipt(&self, h: &Hist, user: &User, from: i64, label: &str) -> Result<EmbedBuilder> {
         let slice = stats::range(&h.entries, from, i64::MAX);
-        let all = stats::top(slice, |e| Some(e.track));
+        let all = stats::top(slice, h.key(Kind::Track));
         let top = &all[..all.len().min(12)];
         let names = self.db().names(Kind::Track, &top.iter().map(|t| t.0).collect::<Vec<_>>()).await?;
         let items: Vec<(u32, &str)> = top.iter().map(|(k, n)| (*n, names.get(k).map_or("?", String::as_str))).collect();

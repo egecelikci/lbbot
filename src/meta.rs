@@ -55,8 +55,7 @@ impl Bot {
             let found = lb.lookup_many(&items).await?;
             save_found(db, &ids, &found).await?;
             // A valid request with no usable match gets a retry delay, including rejected credits.
-            let mut retry: Vec<i32> = ids.iter().zip(&found)
-                .filter(|(_, r)| uuid(&r["recording_mbid"]).is_none()).map(|(&id, _)| id).collect();
+            let mut retry = ids;
             retry.sort_unstable();
             db.retry_track_lookups_later(&retry).await?;
         }
@@ -67,9 +66,10 @@ impl Bot {
         if matches!(field, TrackField::Id) {
             return Ok(facts);
         }
+        let due = db.due_track_facts(tracks).await?;
         let todo: Vec<(i32, String)> = tracks
             .iter()
-            .filter_map(|t| facts.get(t).filter(|f| f.released.is_none()).and_then(|f| Some((*t, f.mbid.clone()?))))
+            .filter_map(|t| facts.get(t).filter(|_| due.contains(t)).and_then(|f| Some((*t, f.mbid.clone()?))))
             .take(FACTS)
             .collect();
         if todo.is_empty() {
@@ -278,15 +278,23 @@ fn merge_ranked_artists(counts: &[(i32, i64)], mbids: &HashMap<i32, String>) -> 
     ranked
 }
 
+/// A name match must agree with the primary artist when that identity is known.
+pub(crate) fn matches_artist(mapping: &Value, expected: Option<&str>) -> bool {
+    expected.is_none_or(|id| mapping["artist_mbids"][0].as_str().is_some_and(|found| found.eq_ignore_ascii_case(id)))
+}
+
 /// Stores what a name lookup found for `tracks` (`found` in the same order, from `Lb::lookup_many`): each
 /// track's recording id and its artist's id, where they have none yet. Every lookup in the bot comes through
 /// here, so the stats, charts and cards share what any of them found.
 pub(crate) async fn save_found(db: &Db, tracks: &[i32], found: &[Value]) -> Result<()> {
     let artists = db.track_artists(tracks).await?;
-    let names = db.names(Kind::Artist, &artists.values().copied().collect::<Vec<_>>()).await?;
+    let ids: Vec<_> = artists.values().copied().collect();
+    let (names, known) = tokio::try_join!(db.names(Kind::Artist, &ids), db.artist_mbids(&ids))?;
     let mut track_mbids: BTreeMap<i32, String> = Default::default();
     let mut artist_mbids: BTreeMap<i32, String> = Default::default();
     for (t, r) in tracks.iter().zip(found) {
+        let expected = artists.get(t).and_then(|artist| known.get(artist)).map(String::as_str);
+        if !matches_artist(r, expected) { continue; }
         if let Some(m) = uuid(&r["recording_mbid"]) {
             track_mbids.entry(*t).or_insert(m);
         }
@@ -320,6 +328,15 @@ pub(crate) mod tests {
     use super::*;
     use crate::lb::{Listen, TrackMetadata};
 
+    #[test]
+    fn artist_identity_validation_requires_a_matching_primary_credit() {
+        let id = "5da64f24-f9a1-4800-aaee-000000000212";
+        assert!(matches_artist(&Value::Null, None));
+        assert!(!matches_artist(&Value::Null, Some(id)));
+        assert!(!matches_artist(&serde_json::json!({"artist_mbids": ["5da64f24-f9a1-4800-aaee-000000000211", id]}), Some(id)));
+        assert!(matches_artist(&serde_json::json!({"artist_mbids": [id.to_ascii_uppercase()]}), Some(id)));
+    }
+
     fn leak(s: String) -> &'static str {
         Box::leak(s.into_boxed_str())
     }
@@ -341,6 +358,7 @@ pub(crate) mod tests {
             chart_cache: Default::default(),
             chart_slots: tokio::sync::Semaphore::new(2),
             roster_gate: Default::default(),
+            index_notifications: Default::default(),
         }
     }
 
@@ -438,6 +456,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_artist_ids_leave_room_for_later_tracks() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::db::connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let artist = format!("Rejected IDs {}", std::process::id());
+        let expected = "5da64f24-f9a1-4800-aaee-000000000312";
+        let wrong = "5da64f24-f9a1-4800-aaee-000000000311";
+        let recording = "5da64f24-f9a1-4800-aaee-000000000313";
+        let listens: Vec<_> = (0..201).map(|i| Listen {
+            listened_at: 1.0, recording_msid: None,
+            track_metadata: TrackMetadata { artist_name: artist.clone(), track_name: format!("Track {i}"),
+                artist_mbid: Some(expected.into()), ..Default::default() },
+        }).collect();
+        let tracks: Vec<_> = db.intern(&listens).await?.iter().map(|e| e.track).collect();
+        let rejected = leak(serde_json::to_string(&(0..50).map(|index| serde_json::json!({
+            "index": index, "artist_credit_name": artist, "artist_mbids": [wrong], "recording_mbid": recording
+        })).collect::<Vec<_>>())?);
+        let accepted = leak(serde_json::json!([{"index": 0, "artist_credit_name": artist,
+            "artist_mbids": [expected], "recording_mbid": recording}]).to_string());
+        let mut responses = vec![(200, 100, rejected); 4];
+        responses.push((200, 100, accepted));
+        let (addr, server) = crate::lb::tests::fake_lb(Box::leak(responses.into_boxed_slice())).await;
+        let bot = bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let facts = bot.track_facts(&tracks, TrackField::Id).await?;
+        assert!(facts.values().all(|f| f.mbid.is_none()));
+        let delayed: i64 = sqlx::query_scalar("SELECT count(*) FROM tracks WHERE id = ANY($1) AND lookup_retry_after > now()")
+            .bind(&tracks[..200]).fetch_one(&db.0).await?;
+        assert_eq!(delayed, 200, "rejected artist IDs must receive the existing retry delay");
+        let facts = bot.track_facts(&tracks, TrackField::Id).await?;
+        assert_eq!(facts[&tracks[200]].mbid.as_deref(), Some(recording));
+        assert!(facts.iter().filter(|(id, _)| **id != tracks[200]).all(|(_, f)| f.mbid.is_none()));
+        assert_eq!(server.await?.len(), 5);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn looks_up_once_then_reads_what_it_stored() -> Result<()> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -490,7 +544,7 @@ pub(crate) mod tests {
         assert_eq!(bot.stored_track_mbid(&artist, "found").await.as_deref(), Some(rec));
         assert_eq!(bot.stored_track_mbid(&artist, "Missing").await, None);
         let chart_found = "13dd61c7-0000-4000-8000-000000000003";
-        save_found(bot.db(), &[missing, new], &[serde_json::json!({"recording_mbid": chart_found}), serde_json::Value::Null]).await?;
+        save_found(bot.db(), &[missing, new], &[serde_json::json!({"recording_mbid": chart_found, "artist_mbids": [artist_mbid]}), serde_json::Value::Null]).await?;
         assert_eq!(bot.stored_track_mbid(&artist, "Missing").await.as_deref(), Some(chart_found));
         assert_eq!(bot.stored_track_mbid(&artist, "Unknown to LB").await.as_deref(), Some(new_rec), "a miss changes nothing");
 

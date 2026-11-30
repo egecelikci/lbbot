@@ -61,11 +61,19 @@ pub enum Kind {
     Track,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum IdentityMatch {
+    Missing,
+    Unresolved,
+    Found(i32, String),
+}
+
 pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
     let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
     sqlx::migrate!().run(&pool).await?;
     let mut db = Db(pool, crypto, Arc::default());
     db.migrate_hashed_ids().await?;
+    db.backfill_recording_counts().await?;
     let registered: Vec<i64> = sqlx::query_scalar("SELECT discord_hash FROM users").fetch_all(&db.0).await?;
     db.2 = Arc::new(RwLock::new(registered.into_iter().collect()));
     Ok(db)
@@ -74,6 +82,34 @@ pub async fn connect(url: &str, crypto: Arc<Crypto>) -> Result<Db> {
 impl Db {
     pub fn is_registered(&self, discord_id: i64) -> bool {
         self.2.read().unwrap().contains(&self.1.id(discord_id))
+    }
+
+    /// Extended history already has recording identities; rebuild their counters once on upgrade.
+    async fn backfill_recording_counts(&self) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(7262872)").execute(&mut *tx).await?;
+        let done: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_state WHERE name = 'recording_counts')")
+            .fetch_one(&mut *tx).await?;
+        if !done {
+            let users: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT user_id FROM history ORDER BY user_id")
+                .fetch_all(&mut *tx).await?;
+            for user in users {
+                let chunks: Vec<Vec<u8>> = sqlx::query_scalar("SELECT data FROM history WHERE user_id = $1 ORDER BY seq")
+                    .bind(user).fetch_all(&mut *tx).await?;
+                let mut counts = HashMap::new();
+                for chunk in chunks {
+                    for entry in history::decode(&chunk)? {
+                        if entry.recording != 0 { *counts.entry(entry.recording).or_default() += 1; }
+                    }
+                }
+                if !counts.is_empty() {
+                    bump(&mut tx, "user_recording_identities", "track_id", user, &counts).await?;
+                }
+            }
+            sqlx::query("INSERT INTO app_state VALUES ('recording_counts')").execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
     /// One-time conversion for databases from before migration 0003 (see `hash_ids`), recorded in `app_state`.
     async fn migrate_hashed_ids(&self) -> Result<()> {
@@ -198,6 +234,23 @@ impl Db {
     pub async fn featured_blocked(&self) -> Result<HashSet<String>> {
         let rows: Vec<String> = sqlx::query_scalar("SELECT release_group FROM featured_block").fetch_all(&self.0).await?;
         Ok(rows.into_iter().collect())
+    }
+
+    pub async fn featured_avatar(&self) -> Result<Option<(String, String)>> {
+        Ok(sqlx::query_as("SELECT release_group, avatar_hash FROM featured_avatar WHERE singleton")
+            .fetch_optional(&self.0).await?)
+    }
+
+    pub async fn set_featured_avatar(&self, current: Option<(&str, &str)>) -> Result<()> {
+        match current {
+            Some((release_group, hash)) => {
+                sqlx::query("INSERT INTO featured_avatar (release_group, avatar_hash) VALUES ($1, $2)
+                     ON CONFLICT (singleton) DO UPDATE SET release_group = $1, avatar_hash = $2")
+                    .bind(release_group).bind(hash).execute(&self.0).await?;
+            }
+            None => { sqlx::query("DELETE FROM featured_avatar").execute(&self.0).await?; }
+        }
+        Ok(())
     }
 
     pub async fn block_featured(&self, release_group: &str) -> Result<()> {
@@ -381,10 +434,20 @@ impl Db {
         Ok(())
     }
 
+    pub async fn due_track_facts(&self, ids: &[i32]) -> Result<HashSet<i32>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        Ok(sqlx::query_scalar("SELECT id FROM tracks WHERE id = ANY($1)
+             AND (released IS NULL OR released = 0 OR coalesce(length_ms, 0) = 0)
+             AND (facts_retry_after IS NULL OR facts_retry_after <= now())")
+            .bind(ids).fetch_all(&self.0).await?.into_iter().collect())
+    }
+
     /// Record successful name lookups and clear any previous retry delay.
     pub async fn set_track_mbids(&self, ids: &[i32], mbids: &[&str]) -> Result<()> {
         sqlx::query(
-            "UPDATE tracks t SET mbid = x.m::uuid, released = NULL, lookup_retry_after = NULL
+            "UPDATE tracks t SET mbid = x.m::uuid, released = NULL, lookup_retry_after = NULL, facts_retry_after = NULL
              FROM unnest($1::int[], $2::text[]) x(id, m) WHERE t.id = x.id AND t.mbid IS NULL",
         )
         .bind(ids).bind(mbids).execute(&self.0).await?;
@@ -397,8 +460,12 @@ impl Db {
         let lengths: Vec<i32> = facts.iter().map(|f| f.length_ms).collect();
         let released: Vec<i32> = facts.iter().map(|f| f.released).collect();
         sqlx::query(
-            "UPDATE tracks t SET released = x.r, length_ms = CASE WHEN x.l > 0 THEN x.l ELSE coalesce(t.length_ms, 0) END
-             FROM unnest($1::int[], $2::int[], $3::int[]) x(id, l, r) WHERE t.id = x.id AND t.released IS NULL",
+            "UPDATE tracks t SET released = CASE WHEN x.r > 0 THEN x.r ELSE coalesce(t.released, 0) END,
+                 length_ms = CASE WHEN x.l > 0 THEN x.l ELSE coalesce(t.length_ms, 0) END,
+                 facts_retry_after = now() + interval '1 day'
+             FROM unnest($1::int[], $2::int[], $3::int[]) x(id, l, r) WHERE t.id = x.id
+                 AND (t.facts_retry_after IS NULL OR t.facts_retry_after <= now())
+                 AND (t.released IS NULL OR t.released = 0 OR coalesce(t.length_ms, 0) = 0)",
         )
         .bind(ids).bind(&lengths).bind(&released).execute(&self.0).await?;
         Ok(())
@@ -596,7 +663,9 @@ impl Db {
         let mut tracks: HashMap<i32, i32> = HashMap::new();
         let mut albums: HashMap<i32, i32> = HashMap::new();
         let mut identities: HashMap<i32, i32> = HashMap::new();
+        let mut recordings = HashMap::new();
         for e in &entries {
+            if e.recording != 0 { *recordings.entry(e.recording).or_default() += 1; }
             *tracks.entry(e.track).or_default() += 1;
             if e.artist != 0 {
                 *identities.entry(e.artist).or_default() += 1;
@@ -608,6 +677,9 @@ impl Db {
         bump(tx, "user_tracks", "track_id", user_id, &tracks).await?;
         if !albums.is_empty() {
             bump(tx, "user_albums", "album_id", user_id, &albums).await?;
+        }
+        if !recordings.is_empty() {
+            bump(tx, "user_recording_identities", "track_id", user_id, &recordings).await?;
         }
         if !identities.is_empty() {
             bump(tx, "user_artist_identities", "artist_id", user_id, &identities).await?;
@@ -667,9 +739,62 @@ impl Db {
         Ok(row)
     }
 
+    pub async fn history_identities(&self, kind: Kind, ids: &[i32]) -> Result<HashMap<i32, i32>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let table = if kind == Kind::Artist { "artists" } else { "tracks" };
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT v.id, CASE WHEN EXISTS (SELECT 1 FROM {table} other
+                 WHERE (other.base_id = v.base_id OR other.id = v.base_id) AND other.mbid <> v.mbid)
+                 THEN v.id ELSE v.base_id END FROM {table} v WHERE v.id = ANY($1) AND v.base_id IS NOT NULL"
+        ))).bind(ids).fetch_all(&self.0).await?.into_iter().collect())
+    }
+
+    pub async fn ambiguous_name(&self, kind: Kind, id: i32) -> Result<bool> {
+        if kind == Kind::Album { return Ok(false); }
+        let table = if kind == Kind::Artist { "artists" } else { "tracks" };
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(DISTINCT mbid) > 1 FROM {table} WHERE id = $1 OR base_id = $1"
+        ))).bind(id).fetch_one(&self.0).await?)
+    }
+
+    /// Use the playing listen's identity instead of combining known namesakes.
+    pub async fn find_mapped(&self, kind: Kind, artist: &str, name: Option<&str>, mapping: &serde_json::Value) -> Result<IdentityMatch> {
+        let Some((base, title)) = self.find(kind, artist, name).await? else { return Ok(IdentityMatch::Missing) };
+        let mbid = match kind {
+            Kind::Artist => crate::lb::uuid(&mapping["artist_mbids"][0])
+                .or_else(|| crate::lb::uuid(&mapping["artists"][0]["artist_mbid"])),
+            Kind::Track => crate::lb::uuid(&mapping["recording_mbid"]),
+            Kind::Album => None,
+        };
+        let Some(mbid) = mbid else {
+            return Ok(if self.ambiguous_name(kind, base).await? { IdentityMatch::Unresolved } else { IdentityMatch::Found(base, title) });
+        };
+        let table = if kind == Kind::Artist { "artists" } else { "tracks" };
+        let exact: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE (base_id = $1 OR id = $1) AND mbid = $2::uuid ORDER BY (base_id IS NULL), id LIMIT 1"
+        ))).bind(base).bind(mbid).fetch_optional(&self.0).await?;
+        let Some(exact) = exact else { return Ok(IdentityMatch::Unresolved) };
+        let resolved = self.history_identities(kind, &[exact]).await?.get(&exact).copied().unwrap_or(exact);
+        Ok(IdentityMatch::Found(resolved, title))
+    }
+
+    async fn selected_counter(&self, kind: Kind, id: i32) -> Result<(&'static str, &'static str)> {
+        if kind != Kind::Album {
+            let table = if kind == Kind::Artist { "artists" } else { "tracks" };
+            let exact: bool = sqlx::query_scalar(AssertSqlSafe(format!("SELECT base_id IS NOT NULL FROM {table} WHERE id = $1")))
+                .bind(id).fetch_optional(&self.0).await?.unwrap_or(false);
+            if exact {
+                return Ok(if kind == Kind::Artist { ("user_artist_identities", "artist_id") } else { ("user_recording_identities", "track_id") });
+            }
+        }
+        Ok(counter_table(kind))
+    }
+
     /// Server WhoKnows when `guild` is given, otherwise bot-wide (private users excluded).
     pub async fn who_knows(&self, kind: Kind, id: i32, guild: Option<i64>) -> Result<Vec<WkRow>> {
-        let (table, col) = counter_table(kind);
+        let (table, col) = self.selected_counter(kind, id).await?;
         Ok(match guild {
             Some(guild) => sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT gm.name, u.lb_name, u.discord_hash, c.plays, count(*) OVER () AS listeners, sum(c.plays) OVER () AS total
@@ -688,7 +813,7 @@ impl Db {
     }
 
     pub async fn plays(&self, kind: Kind, id: i32, user_id: i32, global: bool) -> Result<i32> {
-        let (table, col) = counter_table(kind);
+        let (table, col) = self.selected_counter(kind, id).await?;
         Ok(sqlx::query_scalar(AssertSqlSafe(format!("SELECT c.plays FROM {table} c JOIN users u ON u.id = c.user_id WHERE c.{col} = $1 AND u.id = $2 AND (NOT $3 OR NOT u.private)")))
             .bind(id).bind(user_id).bind(global).fetch_optional(&self.0).await?.unwrap_or(0))
     }
@@ -828,9 +953,22 @@ impl Db {
     /// Limits the counters to the requested artists.
     pub async fn member_artist_plays(&self, guild: i64, artists: &[i32]) -> Result<Vec<(i32, String, i64, i32, i64)>> {
         Ok(sqlx::query_as(
-            "SELECT u.id, gm.name, u.listens::bigint, c.artist_id, c.plays::bigint
-             FROM user_artists c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
-             JOIN users u ON u.id = c.user_id WHERE c.artist_id = ANY($2)",
+            "WITH exact AS (
+                 SELECT c.user_id, c.artist_id, a.base_id, c.plays::bigint,
+                     EXISTS (SELECT 1 FROM artists v WHERE (v.base_id = a.base_id OR v.id = a.base_id) AND v.mbid <> a.mbid) AS ambiguous
+                 FROM user_artist_identities c JOIN artists a ON a.id = c.artist_id
+                 JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
+                 WHERE a.base_id = ANY($2) OR c.artist_id = ANY($2)
+             ), counts AS (
+                 SELECT c.user_id, c.artist_id, c.plays::bigint - coalesce((
+                     SELECT sum(e.plays)::bigint FROM exact e WHERE e.user_id = c.user_id AND e.base_id = c.artist_id AND e.ambiguous
+                 ), 0) AS plays FROM user_artists c WHERE c.artist_id = ANY($2)
+                 UNION ALL
+                 SELECT user_id, artist_id, plays FROM exact WHERE ambiguous AND artist_id = ANY($2)
+             )
+             SELECT u.id, gm.name, u.listens::bigint, c.artist_id, c.plays
+             FROM counts c JOIN guild_members gm ON gm.user_id = c.user_id AND gm.guild_hash = $1
+             JOIN users u ON u.id = c.user_id WHERE c.plays > 0",
         )
         .bind(self.1.id(guild)).bind(artists).fetch_all(&self.0).await?)
     }
@@ -892,22 +1030,6 @@ impl Db {
         sqlx::query("INSERT INTO guilds (guild_hash, prefix) VALUES ($1, $2) ON CONFLICT (guild_hash) DO UPDATE SET prefix = $2")
             .bind(self.1.id(guild)).bind(prefix).execute(&self.0).await?;
         Ok(())
-    }
-
-    pub async fn featured_current(&self) -> Result<Option<String>> {
-        let name: Option<String> = sqlx::query_scalar("SELECT name FROM app_state WHERE name LIKE 'featured:%' LIMIT 1")
-            .fetch_optional(&self.0).await?;
-        Ok(name.and_then(|s| s.strip_prefix("featured:").map(str::to_owned)))
-    }
-
-    pub async fn set_featured_current(&self, rg: Option<&str>) -> Result<()> {
-        let mut tx = self.0.begin().await?;
-        sqlx::query("DELETE FROM app_state WHERE name LIKE 'featured:%'").execute(&mut *tx).await?;
-        if let Some(rg) = rg {
-            sqlx::query("INSERT INTO app_state (name) VALUES ($1) ON CONFLICT DO NOTHING")
-                .bind(format!("featured:{rg}")).execute(&mut *tx).await?;
-        }
-        Ok(tx.commit().await?)
     }
 }
 
@@ -974,6 +1096,7 @@ async fn bump(tx: &mut Tx<'_>, table: &str, col: &str, user_id: i32, counts: &Ha
 }
 
 async fn clear_listening_data(tx: &mut Tx<'_>, user_id: i32) -> Result<()> {
+    sqlx::query("DELETE FROM user_recording_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_tracks WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_albums WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM user_artist_identities WHERE user_id = $1").bind(user_id).execute(&mut **tx).await?;
@@ -999,6 +1122,36 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[tokio::test]
+    async fn history_grouping_preserves_exact_metadata_when_base_mapping_is_missing() -> Result<()> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let id = db.upsert_user(9011, "exact-metadata-regression", "token").await?;
+        let recording = "5da64f24-f9a1-4800-aaee-000000000111";
+        let artist = "5da64f24-f9a1-4800-aaee-000000000110";
+        let entry = db.intern(&[Listen { listened_at: 100.0, recording_msid: None,
+            track_metadata: TrackMetadata { artist_name: "Exact Metadata Artist".into(),
+                track_name: "Mapped recording".into(), recording_mbid: Some(recording.into()),
+                artist_mbid: Some(artist.into()), length_ms: Some(600_000), ..Default::default() } }]).await?[0];
+        let legacy = Entry { ts: 101, artist: 0, recording: 0, ..entry };
+        db.store(id, vec![entry, legacy], true).await?;
+        // intern tolerates a failed base mapping write before creating the exact identity rows.
+        sqlx::query("UPDATE tracks SET mbid = NULL, length_ms = NULL WHERE id = $1").bind(entry.track).execute(&db.0).await?;
+        let named_artist = db.find(Kind::Artist, "Exact Metadata Artist", None).await?.unwrap().0;
+        sqlx::query("UPDATE artists SET mbid = NULL WHERE id = $1").bind(named_artist).execute(&db.0).await?;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        let h = bot.load(&db.user(id).await?).await?.unwrap();
+        assert_eq!(h.entries, [entry, legacy]);
+        assert_eq!(crate::stats::top(&h.entries, h.key(Kind::Track)), [(entry.track, 2)]);
+        assert_eq!(crate::stats::top(&h.entries, h.key(Kind::Artist)), [(named_artist, 2)]);
+        let facts = db.track_facts(&[entry.recording, entry.track]).await?;
+        assert_eq!(facts[&h.entries[0].recording_key()].mbid.as_deref(), Some(recording));
+        assert_eq!(crate::stats::average_length(&h.entries, |track| facts.get(&track).and_then(|f| f.length_ms).map(i64::from)), Some((600_000.0, 0.5)));
+        db.delete_user(id).await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1190,9 +1343,44 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn incomplete_recording_facts_retry_without_losing_known_fields() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
+        let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
+        let entries = db.intern(&[listen(1, "Metadata Retry Audit", "Missing date", None),
+            listen(1, "Metadata Retry Audit", "Missing duration", None)]).await?;
+        let ids: Vec<_> = entries.iter().map(|e| e.track).collect();
+        db.set_track_mbids(&ids, &["5da64f24-f9a1-4800-aaee-000000000001", "5da64f24-f9a1-4800-aaee-000000000002"]).await?;
+        use crate::lb::RecordingFacts;
+        db.set_track_facts(&ids, &[RecordingFacts { length_ms: 200_000, released: 0 },
+            RecordingFacts { length_ms: 0, released: 19_940_822 }]).await?;
+        assert!(db.due_track_facts(&ids).await?.is_empty());
+        sqlx::query("UPDATE tracks SET facts_retry_after = now() - interval '1 second' WHERE id = ANY($1)")
+            .bind(&ids).execute(&db.0).await?;
+        assert_eq!(db.due_track_facts(&ids).await?.len(), 2);
+        const RESPONSE: &str = r#"{
+            "5da64f24-f9a1-4800-aaee-000000000001": {"recording": {"first_release_date": "1994-08-22"}},
+            "5da64f24-f9a1-4800-aaee-000000000002": {"recording": {"length": 200000}}
+        }"#;
+        let (addr, server) = crate::lb::tests::fake_lb(&[(200, 10, RESPONSE)]).await;
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::with_base(&format!("http://{addr}"), String::new()));
+        let facts = bot.track_facts(&ids, crate::meta::TrackField::RecordingDetails).await?;
+        for facts in facts.values() {
+            assert_eq!((facts.length_ms, facts.released), (Some(200_000), Some(19_940_822)));
+        }
+        assert!(db.due_track_facts(&ids).await?.is_empty());
+        assert_eq!(server.await?.len(), 1);
+        // Return the reusable dictionary fixtures to an unqueried state for another run.
+        sqlx::query("UPDATE tracks SET length_ms = NULL, released = NULL, facts_retry_after = NULL WHERE id = ANY($1)")
+            .bind(&ids).execute(&db.0).await?;
+        Ok(())
+    }
+
     /// Ids and lengths that come with listens are kept; lookups and facts fill in the rest. Needs Postgres.
     #[tokio::test]
     async fn name_counters_and_exact_identities_survive_the_same_second() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let db = connect(&url, Arc::new(crate::crypto::test_crypto())).await?;
         let id = db.upsert_user(402, "exact-identities", "token").await?;
@@ -1220,6 +1408,33 @@ mod tests {
         assert_eq!(db.plays(Kind::Track, entries[0].track, id, false).await?, 2);
         assert!(db.track_facts(&[entries[0].track]).await?[&entries[0].track].mbid.is_none());
         assert_eq!(db.server_artist_counts(402).await?, [(entries[0].artist.min(entries[1].artist), 1), (entries[0].artist.max(entries[1].artist), 1)]);
+        let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
+        let h = bot.load(&user).await?.unwrap();
+        for kind in [Kind::Artist, Kind::Track] {
+            assert_eq!(crate::stats::top(&h.entries, h.key(kind)).len(), 2);
+            assert_eq!(crate::stats::streak(&h.entries, h.key(kind)).unwrap().1, 1);
+        }
+        for entry in &entries {
+            for (kind, exact) in [(Kind::Artist, entry.artist), (Kind::Track, entry.recording)] {
+                assert_eq!(db.plays(kind, exact, id, false).await?, 1);
+                let rows = db.who_knows(kind, exact, Some(402)).await?;
+                assert_eq!((rows[0].plays, rows[0].total), (1, 1));
+            }
+        }
+        let mapping = serde_json::json!({"recording_mbid": mapped(2).track_metadata.recording_mbid,
+            "artist_mbids": [mapped(2).track_metadata.artist_mbid]});
+        assert!(matches!(db.find_mapped(Kind::Track, "Exact Namesakes", Some("Same title"), &mapping).await?, IdentityMatch::Found(id, _) if id == entries[1].recording));
+        assert!(matches!(db.find_mapped(Kind::Artist, "Exact Namesakes", None, &mapping).await?, IdentityMatch::Found(id, _) if id == entries[1].artist));
+        assert_eq!(db.find_mapped(Kind::Artist, "Exact Namesakes", None, &serde_json::Value::Null).await?, IdentityMatch::Unresolved);
+        assert!(bot.subject(&user, Kind::Artist, Some("Exact Namesakes".into())).await?.is_err());
+        let artists = [entries[0].artist, entries[1].artist];
+        assert_eq!(db.member_artist_plays(402, &artists).await?.len(), 2);
+        // Unmapped legacy listens remain separate when the name is ambiguous.
+        db.append_listens(id, vec![Entry { ts: 101, artist: 0, recording: 0, ..entries[0] }]).await?;
+        let h = bot.load(&db.user(id).await?).await?.unwrap();
+        assert_eq!(crate::stats::top(&h.entries, h.key(Kind::Artist)).len(), 3);
+        let base_artist = db.find(Kind::Artist, "Exact Namesakes", None).await?.unwrap().0;
+        assert_eq!(db.member_artist_plays(402, &[base_artist]).await?[0].4, 1);
         db.delete_user(id).await?;
         Ok(())
     }
@@ -1234,16 +1449,20 @@ mod tests {
         let other = format!("Other Artist {}", std::process::id());
         let mut first = listen(100, &branded, "Song", None);
         first.track_metadata.artist_mbid = Some("bafcac03-4635-4b1c-86ef-9842b41dbf7d".into());
+        first.track_metadata.recording_mbid = Some("5da64f24-f9a1-4800-aaee-000000000004".into());
         let mut second = listen(100, &other, "Other", None);
         second.track_metadata.artist_mbid = Some("2758e04b-16f9-491e-b653-2ac5aa1ceb8c".into());
         let exact = db.intern(&[first, second]).await?;
-        let old = Entry { artist: 0, ..exact[0] };
+        let old = Entry { artist: 0, recording: 0, ..exact[0] };
         let entries = [vec![old; 30], vec![exact[0]; 20], vec![exact[1]; 40]].concat();
         db.store(id, entries, true).await?;
         let named = db.find(Kind::Artist, &branded, None).await?.unwrap().0;
         assert_eq!(db.server_artist_counts(405).await?.first(), Some(&(named, 50)));
         let bot = crate::meta::tests::bot(db.clone(), crate::lb::Lb::new(String::new()));
         assert_eq!(bot.ranked_artists(vec![(exact[1].artist, 40), (named, 30), (exact[0].artist, 20)], 1).await?.0, [(named, 50)]);
+        let h = bot.load(&db.user(id).await?).await?.unwrap();
+        assert_eq!(crate::stats::top(&h.entries, h.key(Kind::Artist))[0], (named, 50));
+        assert_eq!(crate::stats::top(&h.entries, h.key(Kind::Track))[0], (exact[0].track, 50));
         db.delete_user(id).await?;
         Ok(())
     }
@@ -1346,10 +1565,19 @@ mod tests {
             .bind(discord).bind(db.1.encrypt_legacy("old-token")).fetch_one(&db.0).await?;
         sqlx::query("INSERT INTO guild_members VALUES ($1, $2, 'Old')").bind(guild).bind(id).execute(&db.0).await?;
         sqlx::query("INSERT INTO guilds VALUES ($1, '!')").bind(guild).execute(&db.0).await?;
+        let mut mapped = listen(100, "Migration Artist", "Existing recording", None);
+        mapped.track_metadata.recording_mbid = Some("5da64f24-f9a1-4800-aaee-000000000003".into());
+        let entry = db.intern(&[mapped]).await?[0];
+        db.store(id, vec![entry], true).await?;
+        // Simulate extended history written before recording counters existed.
+        sqlx::query("DELETE FROM user_recording_identities").execute(&db.0).await?;
         sqlx::query("DELETE FROM app_state").execute(&db.0).await?;
 
         db.migrate_hashed_ids().await?;
-        db.migrate_hashed_ids().await?; // runs once: a second start must not hash the ids again
+        db.backfill_recording_counts().await?;
+        db.migrate_hashed_ids().await?;
+        db.backfill_recording_counts().await?; // a second start must not duplicate counts or hash ids again
+        assert_eq!(db.plays(Kind::Track, entry.recording, id, false).await?, 1);
         let other = Db(
             db.0.clone(),
             Arc::new(crate::crypto::Crypto::from_base64("HxwdHh8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo=")?),

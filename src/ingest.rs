@@ -78,6 +78,7 @@ pub struct Ingest {
     /// Full indexes processed at the same time: download and parse (or page through) a whole history and write it.
     /// The rest wait their turn in order, so many logins at once don't spike memory and disk.
     heavy: Semaphore,
+    idle: tokio::sync::Notify,
 }
 
 /// Removes the user from the busy set when the work ends.
@@ -85,12 +86,13 @@ pub(crate) struct BusyGuard(Arc<Ingest>, i64);
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         self.0.busy.lock().unwrap().remove(&self.1);
+        self.0.idle.notify_waiters();
     }
 }
 
 impl Ingest {
     pub fn new(db: Db, lb: Lb) -> Arc<Self> {
-        Arc::new(Self { db, lb, busy: Mutex::default(), recent: Mutex::default(), heavy: Semaphore::new(2) })
+        Arc::new(Self { db, lb, busy: Mutex::default(), recent: Mutex::default(), heavy: Semaphore::new(2), idle: tokio::sync::Notify::new() })
     }
 
     pub(crate) fn claim(self: &Arc<Self>, discord_hash: i64) -> Option<BusyGuard> {
@@ -99,6 +101,23 @@ impl Ingest {
 
     pub fn is_busy(&self, discord_hash: i64) -> bool {
         self.busy.lock().unwrap().contains(&discord_hash)
+    }
+
+    pub(crate) async fn wait_for_index(&self, user_id: i32) -> Result<Option<i32>> {
+        let user = self.db.user(user_id).await?;
+        loop {
+            // Create the waiter before checking the claim so completion cannot be missed.
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if !self.is_busy(user.discord_hash) {
+                break;
+            }
+            idle.await;
+        }
+        let user = self.db.user(user_id).await?;
+        anyhow::ensure!(user.indexed, "history import did not complete");
+        Ok(Some(user.listens))
     }
 
     /// Indexes the whole history from scratch. Runs in the background.
@@ -162,7 +181,7 @@ impl Ingest {
             Ok(Some(verified_boundary)) => verified_boundary,
             Ok(None) => {
                 self.db.set_export_id(user_id, None).await?;
-                anyhow::bail!("export and catch-up do not match the ListenBrainz count");
+                anyhow::bail!("export and catch-up are missing listens from the ListenBrainz count");
             }
             Err(error) if error.is::<PagingLimit>() => {
                 self.db.set_export_id(user_id, None).await?;
@@ -199,9 +218,15 @@ impl Ingest {
             };
             let after = self.lb.listen_count(&user.lb_name, Prio::Background).await?;
             if before == after {
-                if usize::try_from(after).ok() != Some(entries.len()) {
-                    tracing::warn!(user_id = user.id, total = entries.len(), upstream_count = after, "export count mismatch");
+                let total = entries.len();
+                let upstream_count = usize::try_from(after)?;
+                if total < upstream_count {
+                    tracing::warn!(user_id = user.id, total, upstream_count = after, "export is missing listens");
                     return Ok(None);
+                }
+                if total > upstream_count {
+                    // A lower LB count can reflect pending deletions; it does not prove the export is incomplete.
+                    tracing::warn!(user_id = user.id, total, upstream_count = after, "export count mismatch");
                 }
                 return Ok(Some(verified_boundary));
             }
@@ -1136,7 +1161,7 @@ mod tests {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        let id = db.upsert_user(410, "export-lookup-deadline", "token").await?;
+        let id = db.upsert_user(412, "export-lookup-deadline", "token").await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
         let server = tokio::spawn(async move {
@@ -1166,7 +1191,7 @@ mod tests {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        let id = db.upsert_user(409, "poll-deadline", "token").await?;
+        let id = db.upsert_user(413, "poll-deadline", "token").await?;
         db.set_export_id(id, Some(42)).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
@@ -1196,7 +1221,7 @@ mod tests {
 
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let db = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
-        let id = db.upsert_user(410, "corrupt-export", "token").await?;
+        let id = db.upsert_user(414, "corrupt-export", "token").await?;
         db.set_export_id(id, Some(42)).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
@@ -1233,6 +1258,7 @@ mod tests {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return Ok(()) };
         let database = crate::db::connect(&url, std::sync::Arc::new(crate::crypto::test_crypto())).await?;
         let id = database.upsert_user(401, "resumed-export", "token").await?;
+        database.store(id, Vec::new(), true).await?;
         database.set_export_id(id, Some(42)).await?;
         let first = r#"{"listened_at":100.1,"recording_msid":"first","track_metadata":{"artist_name":"Resumed","track_name":"First"}}"#;
         let next = r#"{"listened_at":100.9,"recording_msid":"next","track_metadata":{"artist_name":"Resumed","track_name":"Next"}}"#;
@@ -1240,12 +1266,20 @@ mod tests {
         zip.start_file("listens/2024/1.jsonl", zip::write::SimpleFileOptions::default())?;
         writeln!(zip, "{first}")?;
         let archive = zip.finish()?.into_inner();
-        for stalled in [true, false] {
+        for (stalled, upstream_count) in [(true, 2), (false, 2), (false, 1), (false, 3)] {
+            if database.user(id).await?.indexed {
+                database.upsert_user(401, "resumed-export", "token").await?;
+                database.set_export_id(id, Some(42)).await?;
+            }
+            if upstream_count == 3 {
+                let saved = database.intern(&[listen(50, 7), listen(60, 8), listen(70, 9)]).await?;
+                database.store(id, saved, true).await?;
+            }
             let archive = archive.clone();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let lb = super::Lb::with_base(&format!("http://{}", listener.local_addr()?), String::new());
             let server = tokio::spawn(async move {
-                let count = br#"{"payload":{"count":2}}"#.to_vec();
+                let count = format!(r#"{{"payload":{{"count":{upstream_count}}}}}"#).into_bytes();
                 let replies = [
                     ("/1/export/42", "application/json", br#"{"export_id":42,"status":"completed"}"#.to_vec()),
                     ("/1/export/42/download", "application/zip", archive),
@@ -1277,6 +1311,15 @@ mod tests {
                 let user = database.user(id).await?;
                 assert!(!user.indexed && user.lb_token.is_some() && user.export_id == Some(42));
                 assert_eq!(user.listens, 0);
+            } else if upstream_count == 3 {
+                let error = ingest.index_now(id, guard).await.unwrap_err();
+                assert!(error.to_string().contains("missing listens"));
+                let user = database.user(id).await?;
+                assert!(!user.indexed && user.lb_token.is_some() && user.export_id.is_none());
+                assert_eq!((user.listens, user.last_ts), (3, 70));
+                assert_eq!(database.token(&user)?.as_deref(), Some("token"));
+                let (history, _) = database.history_since(&user, None, i64::MIN).await?.unwrap();
+                assert_eq!(history.iter().map(|entry| entry.ts).collect::<Vec<_>>(), [50, 60, 70]);
             } else {
                 assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), ingest.index_now(id, guard)).await??, Some(2));
                 let user = database.user(id).await?;
